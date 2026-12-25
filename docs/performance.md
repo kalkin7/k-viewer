@@ -6,6 +6,36 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## M6 최종 릴리스 벤치마크 및 패키징 기록 (2026-12-26)
+- 실행 파일 크기: `18.49 MiB` (`19,384,832 bytes`, `target\release\k-viewer.exe`)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, `7,559,103 bytes`)
+- 패키지 SHA256: `8fe18c122ce2afb70648f9a1ca42ee59a494333f6e4718f1197722bd48f5556f`
+
+### 1 MiB 한글 UTF-8 TXT (`1,048,757 bytes`, 예열 1회 + 10회 반복)
+
+| 항목 | 실측값 | 목표 / 판정 |
+|---|---:|---|
+| 냉각/예열 1회 (`startup_to_first_body_ms` / `PeakWS`) | `315.82 ms` / `64.28 MiB` | 참고 열 |
+| 10회 시작 중앙값 (`median`) | **`338.85 ms`** | `1,000 ms` 이내 (통과) |
+| 10회 시작 최솟값 / p95·최댓값 | `314.08 ms` / `355.00 ms` | `1,000 ms` 이내 (통과) |
+| 10회 최대 작업 집합 (`PeakWS`) / `PeakPriv` | **`65.23 MiB`** / `113.18 MiB` | `100 MiB` 이하 (통과) |
+| 100페이지 넘김 미적중 (`p50` / `p95` / `max`) | `0.108` / **`0.187`** / `0.209 ms` | `p95 100 ms` 이내 (통과) |
+| 100페이지 넘김 적중 (`p50` / `p95` / `max`) | `0.016` / **`0.019`** / `0.036 ms` | `p95 33 ms` 이내 (통과) |
+| 조판 LRU 캐시 사용량 (`layout_cache_bytes`) | `3,569,092 B` (`3.40 MiB`) | 상한 `12 MiB` 이내 (통과) |
+
+### 50 MiB 한글 UTF-8 TXT (`52,437,850 bytes`, 3회 반복), 1 MiB ZIP, IPC
+
+| 항목 | 실측값 | 비고 / 판정 |
+|---|---:|---|
+| 50 MiB TXT 1회차 (`FirstBody` / `PeakWS` / `PeakPriv`) | `481.49 ms` / `157.58 MiB` / `200.50 MiB` | `txt_chapters_count=700`, `exit=0` |
+| 50 MiB TXT 2회차 (`FirstBody` / `PeakWS` / `PeakPriv`) | `451.91 ms` / `157.29 MiB` / `200.15 MiB` | 메모리 누적 없음 |
+| 50 MiB TXT 3회차 (`FirstBody` / `PeakWS` / `PeakPriv`) | `424.68 ms` / `156.56 MiB` / `198.66 MiB` | 100 MiB 목표는 일반 TXT 기준; 50 MiB는 원문 전체 인메모리 보유분 반영 |
+| 1 MiB 단일 TXT `.zip` (`장편1m.zip`) | `336.47 ms` / `PeakWS 63.12 MiB` | `PeakPriv 111.54 MiB`, `txt_chapters_count=14` |
+| 2프로세스 Single Instance IPC (`T21`) | **`35.6 ms`** | `PrimaryAlive=True`, `SecondaryExitCode=0` (통과) |
+| 깨끗한 포터블 압축 해제 실행 (`--m2-verify`) | `340.58 ms` | `data\settings.json`·`history.sqlite3` 자동 생성 확인 |
+
+> 참고: 합성 EPUB 3 스모크는 M3에서 `296.67 ms` / `PeakWS 61.81 MiB`로 확인했으며, M6에서는 `formats`의 EPUB/ZIP 자동 테스트 14건 전체 회귀 통과로 검증했습니다.
+
 ## M5 측정 결과 (`--m2-verify` TXT·단일 TXT ZIP 스모크, 2026-12-26)
 - 실행 파일 크기: `18.47 MiB` (`target\release\k-viewer.exe`, bundled SQLite3 + `image` + TXT 회차 인식 + ZIP TXT 포함)
 

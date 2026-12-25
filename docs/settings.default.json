@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "view": {
+    "mode": "single",
+    "chrome": "normal",
+    "alignment": "left",
+    "max_column_px": 760.0,
+    "gap_px": 40.0,
+    "margin_px": [
+      32.0,
+      36.0,
+      32.0,
+      36.0
+    ]
+  },
+  "font": {
+    "family": "바탕",
+    "weight": 400,
+    "size_px": 20.0,
+    "line_height": 1.7,
+    "letter_px": 0.0,
+    "paragraph_em": 0.4,
+    "indent_em": 0.0,
+    "wrap": "word"
+  },
+  "theme": {
+    "preset": "paper",
+    "custom": {
+      "background": "#F2EDDF",
+      "text": "#413B30",
+      "heading": "#312921",
+      "muted": "#645D52",
+      "link": "#28597A",
+      "match_bg": "#EADBA3",
+      "active_match": "#F3BE58",
+      "match_text": "#201C16"
+    }
+  },
+  "text": {
+    "collapse_blank_lines": false,
+    "join_wrapped_lines": false,
+    "detect_chapters": true
+  },
+  "mouse": {
+    "left_zone": "prev_screen",
+    "right_zone": "next_screen"
+  },
+  "keys": {
+    "back": [
+      "Alt+Left"
+    ],
+    "bookmark": [
+      "Ctrl+B"
+    ],
+    "cancel": [
+      "Escape"
+    ],
+    "close_tab": [
+      "Ctrl+W"
+    ],
+    "copy": [
+      "Ctrl+C"
+    ],
+    "down": [
+      "Down"
+    ],
+    "end": [
+      "Ctrl+End"
+    ],
+    "find": [
+      "Ctrl+F"
+    ],
+    "find_next": [
+      "F3"
+    ],
+    "find_prev": [
+      "Shift+F3"
+    ],
+    "font_down": [
+      "Ctrl+Minus"
+    ],
+    "font_reset": [
+      "Ctrl+0"
+    ],
+    "font_up": [
+      "Ctrl+Plus",
+      "Ctrl+="
+    ],
+    "fullscreen": [
+      "F11"
+    ],
+    "home": [
+      "Ctrl+Home"
+    ],
+    "next_bookmark": [
+      "F2"
+    ],
+    "next_chapter": [
+      "Ctrl+PageDown"
+    ],
+    "next_screen": [
+      "Right",
+      "PageDown",
+      "Space"
+    ],
+    "next_tab": [
+      "Ctrl+Tab"
+    ],
+    "open": [
+      "Ctrl+O"
+    ],
+    "open_folder": [
+      "Ctrl+Shift+O"
+    ],
+    "prev_bookmark": [
+      "Shift+F2"
+    ],
+    "prev_chapter": [
+      "Ctrl+PageUp"
+    ],
+    "prev_screen": [
+      "Left",
+      "PageUp",
+      "Shift+Space"
+    ],
+    "prev_tab": [
+      "Ctrl+Shift+Tab"
+    ],
+    "recent": [
+      "Ctrl+R"
+    ],
+    "scroll": [
+      "3"
+    ],
+    "settings": [
+      "Ctrl+Comma"
+    ],
+    "single": [
+      "1"
+    ],
+    "spread": [
+      "2"
+    ],
+    "toc": [
+      "Ctrl+T"
+    ],
+    "toggle_focus": [
+      "F10"
+    ],
+    "toggle_tools": [],
+    "up": [
+      "Up"
+    ]
+  },
+  "slots": {}
+}

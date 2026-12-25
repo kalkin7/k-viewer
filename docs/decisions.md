@@ -1,5 +1,11 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · M6 배포·라이선스·첫 실행 설정·벤치마크 결정
+- **MIT + 외부 고지 자동 생성 (`scripts/generate-notices.ps1`)**: `Cargo.lock` 기반 `cargo metadata --filter-platform x86_64-pc-windows-msvc`에서 Windows x64 빌드 그래프의 외부 크레이트 341개를 결정론적으로 추출해 `THIRD_PARTY_NOTICES.md`를 생성한다. 카피레프트(GPL/LGPL/AGPL/SSPL) 의존성은 0건이다.
+- **첫 실행 `settings.json` 자동 생성 (`apps/k-viewer/src/main.rs`)**: `store::load_settings_detailed`는 단위 테스트에서 부작용 없이 동작하도록 읽기 전용을 유지하고, 실제 앱 진입점(`KViewerApp::new`)에서만 파일 미존재 시 `save_settings_checked`로 전체 기본 설정을 원자적으로 생성해 `R07`과 포터블 첫 실행 요구를 만족시킨다.
+- **릴리스 검증 플래그 (`--version` / `--m6-bench`)**: 단일 인스턴스 IPC 진입 전에 `--version`/`-V`를 즉시 처리하고, `--m6-bench`로 실제 DirectWrite 셰이핑 기반 100페이지 미적중/적중 지연과 캐시 바이트 사용량을 재현 가능하게 측정한다.
+- **50 MiB TXT 메모리 기록 원칙**: 현재 인메모리 `Arc<str>` 설계에서 50 MiB TXT는 시작 `424–481 ms`로 빠르나 `PeakWS ~157 MiB`로 일반(1 MiB) 목표 `100 MiB`를 초과한다. 이를 축소·누락하지 않고 [docs/performance.md](docs/performance.md)에 사실대로 분리 기록했다.
+
 ## 2026-12-26 · M5 TXT 회차 자동 인식·ZIP 내부 TXT 결정
 - **TXT 회차 패턴 및 키워드 경계 규칙 (`crates/reader-core/src/chapters.rs`)**: 숫자+단위 패턴(`제 1장`, `제12화 귀환`, `003화` 등)은 직후 경계(끝/공백/구두점)를 요구해 조사 결합(`3화를`)을 배제하고, `프롤로그`·`에필로그`·`외전` 같은 독립 키워드는 뒤에 숫자나 구분 기호가 오지 않으면 일반 문장(`외전 본문.`, `프롤로그는 길었다.`)으로 간주해 오탐을 차단한다. `text_cleanup.rs`도 동일 판별 함수를 재사용한다.
 - **`SafeZipArchive` 인덱스·CP949 파일명 후보 (`crates/formats/src/zip_safe.rs`, `zip_txt.rs`)**: 기존 `SafeZipArchive`의 보안 한도(`10,000` 항목 / 단일 `128 MiB` / 전체 `512 MiB` / 경로 이탈 거부)를 그대로 재사용하면서 Central Directory 순번(`entry_index`) 기반 조회와 비-UTF-8 플래그 항목의 CP949(`EUC_KR`) 후보 경로를 제공한다. 중첩 `.zip`은 목록에서 제외하며 `.zip`만 든 아카이브는 `NestedArchiveNotSupported` 오류로 거부한다.

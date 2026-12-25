@@ -1,5 +1,45 @@
 # k-viewer 진행 기록
 
+## M6 배포 준비·패키징·전체 회귀 및 성능 검증 (완료 · 2026-12-26)
+
+### 완료한 항목
+- 라이선스·외부 고지·배포 기본 설정:
+  - `LICENSE` (MIT License) 추가
+  - `scripts/generate-notices.ps1` 작성 및 `THIRD_PARTY_NOTICES.md` 생성 (Windows x64 빌드 그래프 외부 크레이트 **341개**, 카피레프트 **0건**)
+  - `docs/settings.default.json` 추가 (`R07` 계약: `docs/settings.schema.json`과 동반 배포)
+  - `.gitignore`에 `/dist` 추가
+- 첫 실행 기본 설정 생성 보완 (`apps/k-viewer/src/main.rs`):
+  - 깨끗한 포터블 검증에서 `data\settings.json`이 첫 실행 시 자동 생성되지 않던 점을 발견해, `KViewerApp::new`에서 미존재 시 `save_settings_checked`로 전체 기본 설정을 생성하도록 수정(쓰기 불가 시 세션 전용 안내)
+- CLI 및 회귀 테스트 보강 (`apps/k-viewer/src/main.rs`):
+  - `--version` / `-V` (`k-viewer 0.1.0`), `--m6-bench`(실제 DirectWrite 100페이지 미적중/적중 벤치마크) 추가
+  - 누락 회귀 테스트 5개 추가: `t11_korean_space_path_normalization_and_same_book_identity`, `t15_settings_default_and_schema_json_and_color_only_preserves_layout_key`, `t17_click_zone_boundaries_drag_threshold_and_swap_persistence`, `t18_focus_chrome_persists_while_fullscreen_is_transient`, `t19_reset_settings_and_clear_history_are_strictly_isolated`
+- 패키징 및 깨끗한 추출 실행:
+  - `scripts/package-windows.ps1` 작성 및 `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, SHA256 `8fe18c122ce2afb70648f9a1ca42ee59a494333f6e4718f1197722bd48f5556f`) 생성
+  - 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증: `--version`, `--m2-verify` (`exit=0`, `340.58 ms`), `data\settings.json`·`history.sqlite3` 생성, `dumpbin /dependents` 비표준 외부 DLL 0건 확인
+- 문서 정리:
+  - `README.md` v0.1.0 최종 사용자·개발자 문서화
+  - `docs/verification.md` 신규 작성 (`T01`–`T23` 전체 검증표, 자동/실측/미검증 분리 표기)
+  - `docs/performance.md` M6 최종 벤치마크(1 MiB 10회 중앙값 `338.85 ms`, 100p 미적중 p95 `0.187 ms` / 적중 p95 `0.019 ms`, 50 MiB 3회 `424.68–481.49 ms`, 1 MiB ZIP `336.47 ms`, IPC `35.6 ms`) 기록
+
+### 실행한 명령과 결과
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **62개** 테스트 통과: `reader-core` 18, `formats` 14, `layout` 12, `store` 6, `k-viewer` 12)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`18.49 MiB`**)
+- `scripts/generate-notices.ps1` → `THIRD_PARTY_NOTICES.md` (341개, copyleft 0건)
+- `scripts/package-windows.ps1 -SkipBuild` → `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`) + `.sha256`
+
+### 미확인·수동/환경별 미검증 항목
+- `T14` 실제 픽셀 크기 스크린샷(16/20/28px × 100/125/150/200% 배율, 밝은/종이/어두운 테마) 육안 판단
+- `T08` Windows Microsoft 한글 IME 실조합 및 `T22` GUI 드래그→클립보드 붙여넣기
+- `1080p / 100% / 60Hz` 내장 그래픽 기준선, 30초 연속 스크롤 프레임 간격(`p95 18ms`), GPU 엔진 추적
+- 50 MiB TXT는 원문 전체 UTF-8 문자열을 메모리에 보유해 `PeakWS ~157 MiB`로 100 MiB 일반 기준을 초과(향후 대용량 청크 스트리밍 뷰어 최적화 대상; 시작 시간은 `424–481 ms`)
+
+### 다음 한 가지 작업
+- 수동 실기기 검수(`T14`, `T08` IME, `T22`, 내장 그래픽 스크롤) 수행 후 원격 게시 승인 시 태그 `v0.1.0` 및 GitHub Release 배포.
+
+---
+
 ## M5 한국어 편의 기능 (완료 · 2026-12-26)
 
 ### 완료한 항목

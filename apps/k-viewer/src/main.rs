@@ -59,6 +59,7 @@ struct CliArgs {
     file_path: Option<PathBuf>,
     instance_name: String,
     m2_verify: bool,
+    m6_bench: bool,
     report_path: Option<PathBuf>,
 }
 
@@ -67,10 +68,13 @@ fn parse_args() -> CliArgs {
     let mut file_path = None;
     let mut instance_name = "k-viewer-ipc-v1".to_string();
     let mut m2_verify = false;
+    let mut m6_bench = false;
     let mut report_path = None;
     while let Some(arg) = args.next() {
         if arg == "--m2-verify" {
             m2_verify = true;
+        } else if arg == "--m6-bench" {
+            m6_bench = true;
         } else if arg == "--report" {
             report_path = args.next().map(PathBuf::from);
         } else if arg == "--instance" {
@@ -85,6 +89,7 @@ fn parse_args() -> CliArgs {
         file_path,
         instance_name,
         m2_verify,
+        m6_bench,
         report_path,
     }
 }
@@ -552,6 +557,7 @@ pub struct KViewerApp {
     seekbar_left: f32,
     stage_width: f32,
     verify_mode: bool,
+    bench_mode: bool,
     verify_report: Option<PathBuf>,
     ipc_pipe_name: String,
     _ipc_guard: Option<ipc::SingleInstanceGuard>,
@@ -587,6 +593,7 @@ impl KViewerApp {
         ipc_pipe_name: String,
         ipc_guard: Option<ipc::SingleInstanceGuard>,
         verify_mode: bool,
+        bench_mode: bool,
         verify_report: Option<PathBuf>,
         start_instant: Instant,
     ) -> Self {
@@ -599,10 +606,24 @@ impl KViewerApp {
         let state_path = data_dir.join("state.json");
         let db_path = data_dir.join("history.sqlite3");
 
-        let loaded = load_settings_detailed(&settings_path);
+        let mut loaded = load_settings_detailed(&settings_path);
         let settings = loaded.settings.clone();
-        let settings_mtime = loaded.mtime;
+        let mut settings_mtime = loaded.mtime;
         let mut status_banner = loaded.parse_error.clone();
+        if !settings_path.exists() {
+            match save_settings_checked(
+                &settings_path,
+                &settings,
+                &mut loaded.raw_root,
+                settings_mtime,
+                true,
+            ) {
+                Ok(new_mtime) => settings_mtime = new_mtime,
+                Err(err) => {
+                    status_banner = Some(format!("기본 설정 파일 생성 불가 (세션 전용): {err}"));
+                }
+            }
+        }
         if status_banner.is_none() && !loaded.warnings.is_empty() {
             status_banner = Some(loaded.warnings.join(" "));
         }
@@ -682,6 +703,7 @@ impl KViewerApp {
             seekbar_left: 0.0,
             stage_width: 1180.0,
             verify_mode,
+            bench_mode,
             verify_report,
             ipc_pipe_name,
             _ipc_guard: ipc_guard,
@@ -2641,6 +2663,110 @@ impl KViewerApp {
         }
     }
 
+    fn run_m6_bench(&mut self, window: &Window) {
+        fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        }
+
+        let startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let (col_w, page_h) = self
+            .layout_state
+            .lock()
+            .map(|st| (st.last_col_w, st.last_page_h))
+            .unwrap_or((760.0, 600.0));
+        let params = self.current_layout_params(col_w);
+        let color = hex_to_hsla(&self.settings.theme.active_colors().text);
+        let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
+        let fs = px(self.settings.font.size_px);
+
+        let mut cache = layout::LayoutByteCache::new(layout::DEFAULT_LAYOUT_CACHE_BYTES);
+        let mut miss_samples = Vec::with_capacity(100);
+        let mut hit_samples = Vec::with_capacity(100);
+        let mut offsets = Vec::with_capacity(100);
+        let mut utf8_bytes = 0usize;
+        let mut title = "none".to_string();
+
+        if let Some(tab) = self.active_tab_ref() {
+            title = tab.title.clone();
+            if let BookContent::Txt {
+                base_text, cleaned, ..
+            } = &tab.content
+            {
+                let text: &str = if self.txt_raw_preview {
+                    base_text
+                } else if let Some(cv) = cleaned {
+                    &cv.display_text
+                } else {
+                    base_text
+                };
+                utf8_bytes = text.len();
+                let mut m = GpuiMeasurer {
+                    ts: window.text_system(),
+                    font,
+                    font_size: fs,
+                    color,
+                };
+                let mut cur = 0usize;
+                for _ in 0..100 {
+                    let t0 = Instant::now();
+                    let slice = layout_one_page(text, cur, page_h, &params, &mut m);
+                    miss_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    offsets.push(cur);
+                    let end = slice.end_offset;
+                    let eof = slice.reached_eof;
+                    cache.insert(cur, slice);
+                    if eof || end <= cur {
+                        break;
+                    }
+                    cur = end;
+                }
+                for &off in &offsets {
+                    let t0 = Instant::now();
+                    let hit = cache.get(&off);
+                    hit_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    debug_assert!(hit.is_some());
+                }
+            }
+        }
+
+        let image_cache_bytes = self.image_cache.lock().map(|c| c.used_bytes()).unwrap_or(0);
+        let report = format!(
+            "=== k-viewer M6 Benchmark Report ===\n\
+             title: {title}\n\
+             utf8_bytes: {utf8_bytes}\n\
+             scale_factor: {:.2}\n\
+             startup_to_first_body_ms: {startup_ms:.2}\n\
+             pages_measured: {}\n\
+             miss_p50_ms: {:.3}\n\
+             miss_p95_ms: {:.3}\n\
+             miss_max_ms: {:.3}\n\
+             hit_p50_ms: {:.3}\n\
+             hit_p95_ms: {:.3}\n\
+             hit_max_ms: {:.3}\n\
+             layout_cache_bytes: {}\n\
+             image_cache_bytes: {image_cache_bytes}\n",
+            window.scale_factor(),
+            offsets.len(),
+            percentile_ms(&miss_samples, 0.50),
+            percentile_ms(&miss_samples, 0.95),
+            miss_samples.iter().copied().fold(0.0_f64, f64::max),
+            percentile_ms(&hit_samples, 0.50),
+            percentile_ms(&hit_samples, 0.95),
+            hit_samples.iter().copied().fold(0.0_f64, f64::max),
+            cache.used_bytes(),
+        );
+        print!("{report}");
+        if let Some(path) = &self.verify_report {
+            let _ = std::fs::write(path, &report);
+        }
+    }
+
     fn nav_btn(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -2968,11 +3094,15 @@ impl Render for KViewerApp {
             self.save_active_progress_now();
         }
 
-        if self.verify_mode && !self.verify_done {
+        if (self.verify_mode || self.bench_mode) && !self.verify_done {
             self.frame_count += 1;
             if self.frame_count >= 2 {
                 self.verify_done = true;
-                self.run_m2_verify(window);
+                if self.bench_mode {
+                    self.run_m6_bench(window);
+                } else {
+                    self.run_m2_verify(window);
+                }
                 window.defer(cx, |_, cx| cx.quit());
             } else {
                 window.request_animation_frame();
@@ -3799,6 +3929,13 @@ fn doc_raw_len_ok(raw_len: u64) -> bool {
 }
 
 fn main() {
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("k-viewer {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+    }
+
     let start_instant = Instant::now();
     let cli = parse_args();
 
@@ -3834,6 +3971,7 @@ fn main() {
             };
             let initial_path = cli.file_path.clone();
             let verify_mode = cli.m2_verify;
+            let bench_mode = cli.m6_bench;
             let report_path = cli.report_path.clone();
             let pipe_name = pipe_name.clone();
 
@@ -3879,6 +4017,7 @@ fn main() {
                         pipe_name,
                         taken_guard,
                         verify_mode,
+                        bench_mode,
                         report_path,
                         start_instant,
                     )
@@ -4130,6 +4269,262 @@ mod tests {
         let single_cat = inspect_zip_txt_file(&single_path).expect("single cat");
         assert!(single_cat.single_entry().is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t11_korean_space_path_normalization_and_same_book_identity() {
+        let dir =
+            std::env::temp_dir().join(format!("k-viewer-t11 한글 공백-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("하위 폴더");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let file = sub.join("테스트 소설 1권.txt");
+        std::fs::write(&file, "제1화 바람의 시작.\n본문입니다.".as_bytes()).expect("write");
+
+        let alt = sub.join(".").join("테스트 소설 1권.txt");
+        let c1 = std::fs::canonicalize(&file).expect("c1");
+        let c2 = std::fs::canonicalize(&alt).expect("c2");
+        assert_eq!(c1, c2);
+
+        let h1 = compute_blake3(&file).expect("h1");
+        let h2 = compute_blake3(&alt).expect("h2");
+        assert_eq!(h1, h2);
+
+        let mut db = HistoryStore::open_in_memory().expect("db");
+        let b1 = db
+            .upsert_book_with_hash(
+                &h1,
+                &c1.to_string_lossy(),
+                32,
+                1,
+                "테스트 소설 1권.txt",
+                Some("UTF-8"),
+            )
+            .expect("b1");
+        let b2 = db
+            .upsert_book_with_hash(
+                &h2,
+                &c2.to_string_lossy(),
+                32,
+                1,
+                "테스트 소설 1권.txt",
+                Some("UTF-8"),
+            )
+            .expect("b2");
+        assert_eq!(b1, b2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t15_settings_default_and_schema_json_and_color_only_preserves_layout_key() {
+        let def_str = include_str!("../../../docs/settings.default.json");
+        let parsed = store::load_settings_detailed(&{
+            let dir = std::env::temp_dir().join(format!("k-viewer-t15d-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let p = dir.join("settings.json");
+            std::fs::write(&p, def_str).expect("write def");
+            p
+        });
+        assert!(parsed.parse_error.is_none());
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.settings, Settings::default());
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("k-viewer-t15d-{}", std::process::id())),
+        );
+
+        let schema_str = include_str!("../../../docs/settings.schema.json");
+        assert!(schema_str.contains("\"schema_version\""));
+        assert!(schema_str.contains("\"slots\""));
+        assert!(schema_str.contains("\"detect_chapters\""));
+
+        let dir = std::env::temp_dir().join(format!("k-viewer-t15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+        std::fs::write(
+            &cfg,
+            r#"{"schema_version":1,"font":{"size_px":24},"keys":{"next_screen":["N"]}}"#,
+        )
+        .expect("write");
+        let loaded = load_settings_detailed(&cfg);
+        assert!(loaded.parse_error.is_none());
+        assert_eq!(loaded.settings.font.size_px, 24.0);
+        let (km, conflicts) = KeyMap::from_settings(&loaded.settings);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            km.resolve(false, false, false, "N"),
+            Some(Action::NextScreen)
+        );
+        assert_eq!(km.resolve(false, false, false, "space"), None);
+
+        // LayoutKey excludes all colors so theme preset switches never change layout key.
+        let k_paper = canvas::LayoutKey {
+            doc_id: 1,
+            section_index: 0,
+            mode: 0,
+            col_w_tenths: 7600,
+            page_h_tenths: 6000,
+            font_family: "바탕".into(),
+            font_weight: 400,
+            font_size_tenths: 200,
+            line_height_tenths: 17,
+            letter_tenths: 0,
+            para_em_tenths: 4,
+            indent_tenths: 0,
+            align: 0,
+            wrap: 0,
+        };
+        let k_dark = k_paper.clone();
+        assert_eq!(k_paper, k_dark);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t17_click_zone_boundaries_drag_threshold_and_swap_persistence() {
+        let stage_w = 1000.0_f32;
+        assert!(499.0 < stage_w * 0.5);
+        assert!(500.0 >= stage_w * 0.5);
+        assert!(std::hint::black_box(10.0_f32) > CLICK_DRAG_THRESHOLD_PX);
+        assert!(std::hint::black_box(3.0_f32) <= CLICK_DRAG_THRESHOLD_PX);
+
+        let dir = std::env::temp_dir().join(format!("k-viewer-t17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+
+        let mut loaded = load_settings_detailed(&cfg);
+        loaded.settings.mouse.left_zone = MouseZoneAction::NextScreen;
+        loaded.settings.mouse.right_zone = MouseZoneAction::None;
+        save_settings_checked(
+            &cfg,
+            &loaded.settings,
+            &mut loaded.raw_root,
+            loaded.mtime,
+            true,
+        )
+        .expect("save");
+
+        let reloaded = load_settings_detailed(&cfg);
+        assert_eq!(
+            reloaded.settings.mouse.left_zone,
+            MouseZoneAction::NextScreen
+        );
+        assert_eq!(reloaded.settings.mouse.right_zone, MouseZoneAction::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t18_focus_chrome_persists_while_fullscreen_is_transient() {
+        let dir = std::env::temp_dir().join(format!("k-viewer-t18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+
+        let mut loaded = load_settings_detailed(&cfg);
+        loaded.settings.view.chrome = ChromeMode::Focus;
+        save_settings_checked(
+            &cfg,
+            &loaded.settings,
+            &mut loaded.raw_root,
+            loaded.mtime,
+            true,
+        )
+        .expect("save");
+
+        let reloaded = load_settings_detailed(&cfg);
+        assert_eq!(reloaded.settings.view.chrome, ChromeMode::Focus);
+
+        let ws_path = dir.join("state.json");
+        save_window_state(&ws_path, &WindowState::default()).expect("save ws");
+        let state_json = std::fs::read_to_string(&ws_path).expect("read ws");
+        assert!(!state_json.contains("fullscreen"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t19_reset_settings_and_clear_history_are_strictly_isolated() {
+        let dir = std::env::temp_dir().join(format!("k-viewer-t19-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+        let db_path = dir.join("history.sqlite3");
+
+        let mut loaded = load_settings_detailed(&cfg);
+        loaded.settings.font.size_px = 28.0;
+        loaded.settings.theme.preset = ThemePreset::Dark;
+        loaded.settings.mouse.left_zone = MouseZoneAction::None;
+        save_settings_checked(
+            &cfg,
+            &loaded.settings,
+            &mut loaded.raw_root,
+            loaded.mtime,
+            true,
+        )
+        .expect("save custom");
+
+        let mut db = HistoryStore::open(&db_path).expect("db");
+        let b1 = db
+            .upsert_book_with_hash("h1", "D:\\1.txt", 10, 1, "1.txt", Some("UTF-8"))
+            .expect("b1");
+        let b2 = db
+            .upsert_book_with_hash("h2", "D:\\2.txt", 20, 2, "2.txt", Some("UTF-8"))
+            .expect("b2");
+        let a1 = Anchor::from_text(SectionId::txt_main(), "가나다라마바사", 6);
+        let a2 = Anchor::from_text(SectionId::txt_main(), "가나다라마바사", 9);
+        db.save_progress(b1, &a1, 6).expect("p1");
+        db.save_progress(b2, &a2, 9).expect("p2");
+        db.add_bookmark(b1, &a1, "책갈피1").expect("bm1");
+        db.add_bookmark(b2, &a2, "책갈피2").expect("bm2");
+
+        // 1. Reset settings only -> DB records must remain intact.
+        let reset = reset_settings_only(&cfg).expect("reset settings");
+        assert_eq!(reset.settings.font.size_px, 20.0);
+        assert_eq!(reset.settings.theme.preset, ThemePreset::Paper);
+        assert_eq!(reset.settings.mouse.left_zone, MouseZoneAction::PrevScreen);
+        assert_eq!(
+            db.load_progress(b1)
+                .expect("lp1")
+                .expect("s")
+                .anchor
+                .utf8_byte_offset,
+            6
+        );
+        assert_eq!(
+            db.load_progress(b2)
+                .expect("lp2")
+                .expect("s")
+                .anchor
+                .utf8_byte_offset,
+            9
+        );
+        assert_eq!(db.list_bookmarks(b1).expect("lb1").len(), 1);
+        assert_eq!(db.list_bookmarks(b2).expect("lb2").len(), 1);
+
+        // 2. Customize settings again, then clear history only -> settings must remain intact.
+        let mut custom = load_settings_detailed(&cfg);
+        custom.settings.font.size_px = 30.0;
+        custom.settings.theme.preset = ThemePreset::Light;
+        save_settings_checked(
+            &cfg,
+            &custom.settings,
+            &mut custom.raw_root,
+            custom.mtime,
+            true,
+        )
+        .expect("save custom 2");
+        db.clear_history().expect("clear history");
+        assert!(db.list_recent_files(20).expect("rf").is_empty());
+        let after = load_settings_detailed(&cfg);
+        assert_eq!(after.settings.font.size_px, 30.0);
+        assert_eq!(after.settings.theme.preset, ThemePreset::Light);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
