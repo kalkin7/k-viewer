@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://k-viewer.local/settings.schema.json",
+  "title": "k-viewer settings.json (schema_version 1)",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "view": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "mode": { "type": "string", "enum": ["single", "spread", "scroll"] },
+        "chrome": { "type": "string", "enum": ["normal", "focus"] },
+        "alignment": { "type": "string", "enum": ["left", "justify"] },
+        "max_column_px": { "type": "number", "minimum": 320, "maximum": 1600 },
+        "gap_px": { "type": "number", "minimum": 0, "maximum": 200 },
+        "margin_px": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 120 },
+          "minItems": 4,
+          "maxItems": 4
+        }
+      }
+    },
+    "font": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "family": { "type": "string" },
+        "weight": { "type": "integer", "minimum": 100, "maximum": 900 },
+        "size_px": { "type": "number", "minimum": 12, "maximum": 60 },
+        "line_height": { "type": "number", "minimum": 1.1, "maximum": 2.5 },
+        "letter_px": { "type": "number", "minimum": -1, "maximum": 5 },
+        "paragraph_em": { "type": "number", "minimum": 0, "maximum": 2 },
+        "indent_em": { "type": "number", "minimum": 0, "maximum": 3 },
+        "wrap": { "type": "string", "enum": ["word", "grapheme"] }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "preset": { "type": "string", "enum": ["light", "paper", "dark", "custom"] },
+        "custom": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "background": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "text": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "heading": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "muted": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "link": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "match_bg": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "active_match": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "match_text": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
+          }
+        }
+      }
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "collapse_blank_lines": { "type": "boolean" },
+        "join_wrapped_lines": { "type": "boolean" },
+        "detect_chapters": { "type": "boolean" }
+      }
+    },
+    "mouse": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "left_zone": { "type": "string", "enum": ["prev_screen", "next_screen", "toggle_tools", "none"] },
+        "right_zone": { "type": "string", "enum": ["prev_screen", "next_screen", "toggle_tools", "none"] }
+      }
+    },
+    "keys": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    }
+  }
+}

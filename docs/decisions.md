@@ -1,15 +1,15 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · M2 조판·저장·IPC 결정
+- **SQLite 및 해시**: `rusqlite = "0.32"` (`bundled`) + `blake3 = "1"`을 `crates/store`에 도입. `PRAGMA user_version = 1`, `foreign_keys = ON`, `journal_mode = WAL`.
+- **Windows Single Instance IPC(`apps/k-viewer/src/ipc.rs`)**: `windows-sys = "0.61"` (`Win32_System_Pipes`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_Storage_FileSystem`)로 명명된 Mutex + Named Pipe 구현.
+  - **발견·수정**: `gpui::Application::run(move |cx| ...)`은 초기화 클로저를 한 번 실행한 뒤 해제하므로, 클로저 안에서 `let _ = &guard;`로 참조만 잡으면 Mutex 핸들이 즉시 닫힌다. **`SingleInstanceGuard`를 `KViewerApp` 엔티티가 직접 소유**하도록 변경해 창이 닫힐 때까지 단일 인스턴스 잠금이 유지되도록 수정.
+- **색상 변경 비재배치**: `canvas::LayoutKey`에서 모든 색상 필드를 제외해 테마/색상만 변경해도 레이아웃 캐시와 페이지 경계가 재계산되지 않게 보장(`T15`).
+- **설정·기록 분리(`T19`)**: `settings.json`(보기·서체·테마·단축키), `state.json`(창 크기·열린 탭 세션), `history.sqlite3`(책 해시·위치·최근 파일/폴더·책갈피)를 완전히 분리.
+
 ## 2026-12-26 · M1 TXT 디코딩·페이지네이션·입력 API
-- **인코딩 판별(`crates/formats`)**: `encoding_rs = "0.8.44"`를 도입해 `EUC_KR`로 CP949를 처리. `BOM → 엄격 UTF-8 → 무BOM UTF-16 NUL 분포 휴리스틱 → 한국어 우선 CP949` 순으로 판별하며, 항상 `File::open` 읽기 전용으로만 연다.
-- **뷰포트 우선 조판(`crates/layout`)**: 대용량 TXT에서도 첫 본문과 페이지 넘김이 `1ms` 미만으로 유지되도록 `layout_one_page`는 현재 화면 높이를 채우는 문단까지만 토크나이즈·측정한다. 개행 없는 초장문(100k 자)은 `8 KiB` 접두사로 잘라 처리하고, `byte_range` 기반으로 전진을 보장한다.
-- **MSRV 호환성**: `is_multiple_of`(Rust 1.87+) 대신 `% LINE_INDEX_STRIDE == 0`을 사용해 워크스페이스 `rust-version = "1.85"`를 유지.
-- **GPUI 0.3.0 입력 API 확인**:
-  - 휠 이벤트 메서드는 `on_scroll_wheel`(deprecated)이 아니라 `on_scroll`을 사용.
-  - 파일 대화상자는 `cx.prompt_for_paths(PathPromptOptions)` (`oneshot::Receiver`)로 비동기 호출.
-  - 탐색기 드래그 앤 드롭은 `.on_drop::<ExternalPaths>`로 수신.
-- **어두운 테마 대비 수정**: 어두운 테마(`ThemePreset::Dark`)의 강조색을 `#276C60`에서 `#90CBB8`로 분리해 활성 버튼 가독성을 확보.
+- `encoding_rs = "0.8.44"`, 뷰포트 우선 `layout_one_page`, MSRV `1.85` 유지, GPUI `on_scroll`/`prompt_for_paths`/`ExternalPaths`, 어두운 테마 강조색 `#90CBB8`.
 
 ## 2026-12-25 · 명세 1.2 UI/UX 결정 및 M0 고정
-- 커스텀 타이틀바(CSD), Overlay 패널, 단일 창 + 탭(`D11`, Windows Mutex + Named Pipe IPC), 본문 드래그 선택·복사(`Ctrl+C`), 최근 파일·최근 폴더(각 최대 20개).
-- Rust `1.101.0-x86_64-pc-windows-msvc`, GPUI `=0.3.0`, `gpui_platform = "=0.3.0"` (`d3d11` + `DirectWrite`), `RenderImage`는 BGRA 순서, `open_window`는 `.detach()` 호출.
+- 커스텀 타이틀바(CSD), Overlay 패널, 단일 창 + 탭(`D11`), 본문 드래그 선택·복사(`Ctrl+C`), 최근 파일·최근 폴더(각 최대 20개).
+- Rust `1.101.0-x86_64-pc-windows-msvc`, GPUI `=0.3.0`, `gpui_platform = "=0.3.0"` (`d3d11` + `DirectWrite`).

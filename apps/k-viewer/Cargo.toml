@@ -18,3 +18,4 @@ layout.workspace = true
 store.workspace = true
 image.workspace = true
 unicode-segmentation.workspace = true
+windows-sys.workspace = true

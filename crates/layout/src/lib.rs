@@ -774,6 +774,220 @@ pub fn find_last_page_start(
     }
 }
 
+/// R02: two-page spread requires each column to have at least 320 logical px.
+pub fn should_use_spread(avail_width: f32, gap_px: f32) -> bool {
+    (avail_width - gap_px) * 0.5 >= 320.0
+}
+
+/// Two-page spread layout. On odd final pages, `right` is `None` (never adds a fake empty page, T03).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpreadSlice {
+    pub left: PageSlice,
+    pub right: Option<PageSlice>,
+}
+
+impl SpreadSlice {
+    pub fn start_offset(&self) -> usize {
+        self.left.start_offset
+    }
+
+    pub fn end_offset(&self) -> usize {
+        self.right
+            .as_ref()
+            .map(|r| r.end_offset)
+            .unwrap_or(self.left.end_offset)
+    }
+
+    pub fn reached_eof(&self) -> bool {
+        self.right
+            .as_ref()
+            .map(|r| r.reached_eof)
+            .unwrap_or(self.left.reached_eof)
+    }
+}
+
+pub fn layout_spread_page(
+    text: &str,
+    start_offset: usize,
+    page_height: f32,
+    params: &LayoutParams,
+    measurer: &mut impl TextMeasurer,
+) -> SpreadSlice {
+    let left = layout_one_page(text, start_offset, page_height, params, measurer);
+    let right = if left.reached_eof {
+        None
+    } else {
+        Some(layout_one_page(
+            text,
+            left.end_offset,
+            page_height,
+            params,
+            measurer,
+        ))
+    };
+    SpreadSlice { left, right }
+}
+
+/// Continuous scroll viewport slice using the exact same layout algorithm as pagination.
+/// `extra_height` provides seamless lookahead for smooth vertical pixel scrolling.
+pub fn layout_scroll_slice(
+    text: &str,
+    anchor_offset: usize,
+    viewport_height: f32,
+    params: &LayoutParams,
+    measurer: &mut impl TextMeasurer,
+) -> PageSlice {
+    layout_one_page(text, anchor_offset, viewport_height, params, measurer)
+}
+
+/// Extract clean source UTF-8 text for a selection range without virtual justification spaces (T22).
+pub fn extract_selected_text(text: &str, range: Range<usize>) -> String {
+    if text.is_empty() || range.start == range.end {
+        return String::new();
+    }
+    let a = clamp_char_boundary(text, range.start.min(range.end));
+    let b = clamp_char_boundary(text, range.start.max(range.end));
+    if a >= b {
+        return String::new();
+    }
+    text[a..b].to_string()
+}
+
+/// Highlight rectangle in layout-local logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Compute selection highlight rectangles matching laid-out segment coordinates (T22).
+pub fn selection_rects_for_lines(lines: &[LaidOutLine], range: Range<usize>) -> Vec<SelectionRect> {
+    let sel_start = range.start.min(range.end);
+    let sel_end = range.start.max(range.end);
+    if sel_start >= sel_end {
+        return Vec::new();
+    }
+
+    let mut rects = Vec::new();
+    for line in lines {
+        if line.byte_range.end <= sel_start || line.byte_range.start >= sel_end {
+            continue;
+        }
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        for seg in &line.segments {
+            if seg.byte_range.end <= sel_start || seg.byte_range.start >= sel_end {
+                continue;
+            }
+            let len = seg.text.len().max(1) as f32;
+            let local_a = sel_start.saturating_sub(seg.byte_range.start) as f32 / len;
+            let local_b = (sel_end.min(seg.byte_range.end) - seg.byte_range.start) as f32 / len;
+            let sx = seg.x + seg.width * local_a.clamp(0.0, 1.0);
+            let ex = seg.x + seg.width * local_b.clamp(0.0, 1.0);
+            if sx < min_x {
+                min_x = sx;
+            }
+            if ex > max_x {
+                max_x = ex;
+            }
+        }
+        if min_x < max_x {
+            rects.push(SelectionRect {
+                x: min_x,
+                y: line.y,
+                width: max_x - min_x,
+                height: line.height,
+            });
+        }
+    }
+    rects
+}
+
+impl PageSlice {
+    /// Approximate heap byte usage for enforcing the 12 MiB layout cache budget.
+    pub fn approx_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        for line in &self.lines {
+            bytes += std::mem::size_of::<LaidOutLine>();
+            for seg in &line.segments {
+                bytes += std::mem::size_of::<PositionedSegment>() + seg.text.capacity();
+            }
+        }
+        bytes
+    }
+}
+
+/// Default layout cache byte cap (12 MiB per plan).
+pub const DEFAULT_LAYOUT_CACHE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Byte-budgeted LRU cache for laid-out `PageSlice`s.
+pub struct LayoutByteCache<K: Eq + std::hash::Hash + Clone> {
+    cap_bytes: usize,
+    used_bytes: usize,
+    entries: std::collections::HashMap<K, (PageSlice, usize)>,
+    order: std::collections::VecDeque<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> LayoutByteCache<K> {
+    pub fn new(cap_bytes: usize) -> Self {
+        Self {
+            cap_bytes: cap_bytes.max(1024),
+            used_bytes: 0,
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<PageSlice> {
+        let slice = self.entries.get(key)?.0.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(slice)
+    }
+
+    pub fn insert(&mut self, key: K, slice: PageSlice) {
+        let size = slice.approx_bytes();
+        if let Some((_, old_size)) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_size);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.used_bytes + size > self.cap_bytes && !self.order.is_empty() {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some((_, old_size)) = self.entries.remove(&oldest)
+            {
+                self.used_bytes = self.used_bytes.saturating_sub(old_size);
+            }
+        }
+        self.used_bytes += size;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (slice, size));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,5 +1275,106 @@ mod tests {
         }
         assert_eq!(hist.current_start(), 0);
         assert_eq!(PageHistory::progress_percent(0, 0, true), 0.0);
+    }
+
+    #[test]
+    fn t03_single_and_spread_cover_all_paragraphs_without_fake_blank_page() {
+        let mut m = MockMeasurer {
+            char_w: 20.0,
+            space_w: 6.0,
+            em_w: 20.0,
+        };
+        let params = LayoutParams {
+            column_width: 360.0,
+            line_height: 30.0,
+            letter_px: 0.0,
+            paragraph_gap_px: 6.0,
+            indent_px: 0.0,
+            alignment: TextAlignment::Left,
+            wrap: WrapPolicy::Word,
+        };
+        let mut text = String::new();
+        for i in 1..=1000 {
+            text.push_str(&format!("{i:06} 번째 한글 소설 문단입니다.\n"));
+        }
+
+        // Single mode exact coverage
+        let mut offset = 0;
+        let mut single_pages = 0;
+        loop {
+            let p = layout_one_page(&text, offset, 260.0, &params, &mut m);
+            assert_eq!(p.start_offset, offset);
+            assert!(p.end_offset > p.start_offset);
+            offset = p.end_offset;
+            single_pages += 1;
+            if p.reached_eof {
+                assert_eq!(offset, text.len());
+                break;
+            }
+        }
+
+        // Spread mode exact coverage & no fake empty page
+        let mut soff = 0;
+        let mut spread_pages = 0;
+        loop {
+            let sp = layout_spread_page(&text, soff, 260.0, &params, &mut m);
+            assert_eq!(sp.start_offset(), soff);
+            if sp.left.reached_eof {
+                assert!(sp.right.is_none(), "odd final page must not add blank page");
+                spread_pages += 1;
+                assert_eq!(sp.end_offset(), text.len());
+                break;
+            }
+            let r = sp.right.as_ref().expect("right page");
+            assert_eq!(r.start_offset, sp.left.end_offset);
+            spread_pages += 2;
+            soff = sp.end_offset();
+            if sp.reached_eof() {
+                assert_eq!(soff, text.len());
+                break;
+            }
+        }
+        assert_eq!(single_pages, spread_pages);
+        assert!(should_use_spread(700.0, 40.0));
+        assert!(!should_use_spread(660.0, 40.0));
+    }
+
+    #[test]
+    fn t04_t20_t22_anchor_justify_selection_and_cache_budget() {
+        let mut m = MockMeasurer {
+            char_w: 20.0,
+            space_w: 6.0,
+            em_w: 20.0,
+        };
+        let text = "가나 다라 마바 사아 자차 카타 파하 하파 타카 차자 아사 바마 라다 나가";
+        let anchor_offset = text.find("자차").expect("anchor");
+        let p_just = LayoutParams {
+            column_width: 240.0,
+            line_height: 30.0,
+            letter_px: 0.0,
+            paragraph_gap_px: 0.0,
+            indent_px: 0.0,
+            alignment: TextAlignment::Justify,
+            wrap: WrapPolicy::Word,
+        };
+        let page = layout_one_page(text, anchor_offset, 34.0, &p_just, &mut m);
+        assert!(
+            page.lines[0].justified,
+            "mid-paragraph page break line stays justified"
+        );
+        assert!((page.lines[0].right_edge() - 240.0).abs() <= 1.0);
+
+        // Selection excludes virtual justification spaces (T22).
+        let sel = extract_selected_text(text, anchor_offset..(anchor_offset + 13));
+        assert_eq!(sel, "자차 카타");
+        let rects = selection_rects_for_lines(&page.lines, anchor_offset..(anchor_offset + 13));
+        assert!(!rects.is_empty());
+
+        // Byte-budgeted LRU cache evicts cleanly.
+        let mut cache = LayoutByteCache::new(1024);
+        for i in 0..20usize {
+            cache.insert(i, page.clone());
+        }
+        assert!(cache.used_bytes() <= 1024 || cache.len() == 1);
     }
 }

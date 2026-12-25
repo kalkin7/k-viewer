@@ -1,7 +1,8 @@
 //! Core domain models for k-viewer. Strictly independent of GPUI and OS APIs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EXTRACT_VERSION: u32 = 1;
@@ -50,6 +51,57 @@ impl Anchor {
             extract_version: DEFAULT_EXTRACT_VERSION,
         }
     }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+}
+
+/// Resolve a stored `Anchor` against `text`.
+/// Returns `(byte_offset, recovered)` where `recovered` is true when fallback context search or
+/// reset to 0 was needed.
+pub fn resolve_anchor_in_text(text: &str, anchor: &Anchor) -> (usize, bool) {
+    if text.is_empty() {
+        return (0, false);
+    }
+    let off = anchor.utf8_byte_offset;
+    if off <= text.len() && text.is_char_boundary(off) {
+        let after_ok =
+            anchor.context_after.is_empty() || text[off..].starts_with(&anchor.context_after);
+        let before_ok =
+            anchor.context_before.is_empty() || text[..off].ends_with(&anchor.context_before);
+        if after_ok && before_ok {
+            return (off, false);
+        }
+    }
+
+    let combined = format!("{}{}", anchor.context_before, anchor.context_after);
+    if !combined.is_empty() {
+        let mut iter = text.match_indices(&combined);
+        if let Some((pos, _)) = iter.next()
+            && iter.next().is_none()
+        {
+            let target = (pos + anchor.context_before.len()).min(text.len());
+            if text.is_char_boundary(target) {
+                return (target, true);
+            }
+        }
+    }
+
+    if !anchor.context_after.is_empty() {
+        let mut iter = text.match_indices(&anchor.context_after);
+        if let Some((pos, _)) = iter.next()
+            && iter.next().is_none()
+        {
+            return (pos, true);
+        }
+    }
+
+    (0, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -111,6 +163,7 @@ pub struct ThemeColors {
     pub heading: String,
     pub muted: String,
     pub link: String,
+    #[serde(alias = "match")]
     pub match_bg: String,
     pub active_match: String,
     pub match_text: String,
@@ -298,6 +351,33 @@ impl Default for Settings {
     }
 }
 
+/// Separate window/session state stored in `state.json` (never mixed with `settings.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub maximized: bool,
+    pub open_tabs: Vec<String>,
+    pub active_tab_path: Option<String>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: 1180.0,
+            height: 840.0,
+            x: None,
+            y: None,
+            maximized: false,
+            open_tabs: Vec::new(),
+            active_tab_path: None,
+        }
+    }
+}
+
 /// Canonical command IDs and default bindings (R02 / R07).
 pub fn default_keybindings() -> BTreeMap<String, Vec<String>> {
     let entries: &[(&str, &[&str])] = &[
@@ -318,7 +398,7 @@ pub fn default_keybindings() -> BTreeMap<String, Vec<String>> {
         ("next_chapter", &["Ctrl+PageDown"]),
         ("next_bookmark", &["F2"]),
         ("prev_bookmark", &["Shift+F2"]),
-        ("font_up", &["Ctrl+Plus"]),
+        ("font_up", &["Ctrl+Plus", "Ctrl+="]),
         ("font_down", &["Ctrl+Minus"]),
         ("font_reset", &["Ctrl+0"]),
         ("single", &["1"]),
@@ -386,6 +466,178 @@ pub enum Action {
     Cancel,
 }
 
+impl Action {
+    pub fn from_command_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "open" => Self::Open,
+            "open_folder" => Self::OpenFolder,
+            "recent" => Self::Recent,
+            "copy" => Self::Copy,
+            "close_tab" => Self::CloseTab,
+            "next_tab" => Self::NextTab,
+            "prev_tab" => Self::PrevTab,
+            "prev_screen" => Self::PrevScreen,
+            "next_screen" => Self::NextScreen,
+            "up" => Self::Up,
+            "down" => Self::Down,
+            "home" => Self::Home,
+            "end" => Self::End,
+            "prev_chapter" => Self::PrevChapter,
+            "next_chapter" => Self::NextChapter,
+            "next_bookmark" => Self::NextBookmark,
+            "prev_bookmark" => Self::PrevBookmark,
+            "font_up" => Self::FontUp,
+            "font_down" => Self::FontDown,
+            "font_reset" => Self::FontReset,
+            "single" => Self::ModeSingle,
+            "spread" => Self::ModeSpread,
+            "scroll" => Self::ModeScroll,
+            "find" => Self::Find,
+            "find_next" => Self::FindNext,
+            "find_prev" => Self::FindPrev,
+            "bookmark" => Self::ToggleBookmark,
+            "toc" => Self::ToggleToc,
+            "settings" => Self::ToggleSettings,
+            "toggle_focus" => Self::ToggleFocus,
+            "toggle_tools" => Self::ToggleTools,
+            "back" => Self::Back,
+            "fullscreen" => Self::ToggleFullscreen,
+            "cancel" => Self::Cancel,
+            _ => return None,
+        })
+    }
+}
+
+/// Normalized key combination (`ctrl`, `shift`, `alt`, lowercase canonical key name).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyCombo {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: String,
+}
+
+impl KeyCombo {
+    pub fn normalize_key_name(raw: &str) -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plus" | "=" | "equal" => "+".to_string(),
+            "minus" | "-" => "-".to_string(),
+            "comma" | "," => ",".to_string(),
+            "esc" | "escape" => "escape".to_string(),
+            "arrowleft" | "left" => "left".to_string(),
+            "arrowright" | "right" => "right".to_string(),
+            "arrowup" | "up" => "up".to_string(),
+            "arrowdown" | "down" => "down".to_string(),
+            " " | "space" | "spacebar" => "space".to_string(),
+            "pgup" | "pageup" => "pageup".to_string(),
+            "pgdn" | "pagedown" => "pagedown".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut key = None;
+        for part in spec.split('+') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                // Handle literal "+" like "Ctrl++"
+                key = Some("+".to_string());
+                continue;
+            }
+            match trimmed.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "shift" => shift = true,
+                "alt" => alt = true,
+                _ => key = Some(Self::normalize_key_name(trimmed)),
+            }
+        }
+        Some(Self {
+            ctrl,
+            shift,
+            alt,
+            key: key?,
+        })
+    }
+
+    pub fn display(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConflict {
+    pub combo: String,
+    pub first_command: String,
+    pub second_command: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyMap {
+    bindings: HashMap<KeyCombo, Action>,
+}
+
+impl KeyMap {
+    pub fn from_settings(settings: &Settings) -> (Self, Vec<KeyConflict>) {
+        let mut merged = default_keybindings();
+        for (cmd, list) in &settings.keys {
+            merged.insert(cmd.clone(), list.clone());
+        }
+
+        let mut bindings = HashMap::new();
+        let mut owners: HashMap<KeyCombo, String> = HashMap::new();
+        let mut conflicts = Vec::new();
+
+        for (cmd, specs) in merged {
+            let Some(action) = Action::from_command_id(&cmd) else {
+                continue;
+            };
+            for spec in specs {
+                let Some(combo) = KeyCombo::parse(&spec) else {
+                    continue;
+                };
+                if let Some(prev_cmd) = owners.get(&combo) {
+                    if prev_cmd != &cmd {
+                        conflicts.push(KeyConflict {
+                            combo: combo.display(),
+                            first_command: prev_cmd.clone(),
+                            second_command: cmd.clone(),
+                        });
+                    }
+                    continue;
+                }
+                owners.insert(combo.clone(), cmd.clone());
+                bindings.insert(combo, action);
+            }
+        }
+
+        (Self { bindings }, conflicts)
+    }
+
+    pub fn resolve(&self, ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<Action> {
+        let combo = KeyCombo {
+            ctrl,
+            shift,
+            alt,
+            key: KeyCombo::normalize_key_name(key),
+        };
+        self.bindings.get(&combo).copied()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSection {
     pub id: SectionId,
@@ -405,6 +657,86 @@ pub fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
+fn relative_luminance(rgb: (u8, u8, u8)) -> f32 {
+    let conv = |c: u8| {
+        let s = c as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * conv(rgb.0) + 0.7152 * conv(rgb.1) + 0.0722 * conv(rgb.2)
+}
+
+/// WCAG 2.1 contrast ratio (1.0 to 21.0).
+pub fn wcag_contrast_ratio(hex1: &str, hex2: &str) -> f32 {
+    let (Some(a), Some(b)) = (parse_hex_color(hex1), parse_hex_color(hex2)) else {
+        return 21.0;
+    };
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Natural sort comparison so `"2화.txt" < "10화.txt"`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_num = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_num.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_num = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_num.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = a_num.trim_start_matches('0');
+                let b_trim = b_num.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                let len_ord = a_num.len().cmp(&b_num.len());
+                if len_ord != Ordering::Equal {
+                    return len_ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                let ord = ac
+                    .to_ascii_lowercase()
+                    .cmp(&bc.to_ascii_lowercase())
+                    .then_with(|| ac.cmp(&bc));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +749,9 @@ mod tests {
         assert_eq!(anchor.context_before, "가나");
         assert_eq!(anchor.context_after, "다");
         assert_eq!(&text[anchor.utf8_byte_offset..], "다");
+        let json = anchor.to_json().expect("anchor json");
+        let back = Anchor::from_json(&json).expect("anchor parse");
+        assert_eq!(anchor, back);
     }
 
     #[test]
@@ -425,6 +760,16 @@ mod tests {
         let anchor = Anchor::from_text(SectionId::txt_main(), text, 5);
         assert_eq!(anchor.utf8_byte_offset, 3);
         assert_eq!(anchor.context_after, "나다");
+    }
+
+    #[test]
+    fn resolve_anchor_falls_back_to_unique_context() {
+        let old = "가나다라마바사";
+        let anchor = Anchor::from_text(SectionId::txt_main(), old, 6);
+        let shifted = format!("머리말 {old}");
+        let (off, recovered) = resolve_anchor_in_text(&shifted, &anchor);
+        assert!(recovered);
+        assert!(shifted[off..].starts_with("다라마"));
     }
 
     #[test]
@@ -445,10 +790,42 @@ mod tests {
     }
 
     #[test]
-    fn hex_color_parser() {
+    fn hex_color_and_contrast_ratio() {
         assert_eq!(parse_hex_color("#F2EDDF"), Some((0xF2, 0xED, 0xDF)));
         assert_eq!(parse_hex_color("262626"), Some((0x26, 0x26, 0x26)));
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("#GGGGGG"), None);
+        assert!(wcag_contrast_ratio("#FFFFFF", "#000000") > 20.0);
+        assert!(wcag_contrast_ratio("#F2EDDF", "#413B30") > 4.5);
+        assert!(wcag_contrast_ratio("#CCCCCC", "#DDDDDD") < 2.0);
+    }
+
+    #[test]
+    fn keymap_normalizes_and_detects_conflicts() {
+        let mut s = Settings::default();
+        s.keys.insert("next_screen".into(), vec!["n".into()]);
+        s.keys
+            .insert("prev_screen".into(), vec!["Shift+Ctrl+P".into()]);
+        let (map, conflicts) = KeyMap::from_settings(&s);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            map.resolve(false, false, false, "N"),
+            Some(Action::NextScreen)
+        );
+        assert_eq!(
+            map.resolve(true, true, false, "p"),
+            Some(Action::PrevScreen)
+        );
+
+        s.keys.insert("toc".into(), vec!["N".into()]);
+        let (_, conflicts) = KeyMap::from_settings(&s);
+        assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn natural_sort_orders_numeric_chapters_correctly() {
+        let mut items = vec!["10화.txt", "2화.txt", "1화.txt", "20화.txt"];
+        items.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(items, vec!["1화.txt", "2화.txt", "10화.txt", "20화.txt"]);
     }
 }

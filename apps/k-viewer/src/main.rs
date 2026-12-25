@@ -1,59 +1,80 @@
-//! k-viewer M1: Single-page TXT reader with multi-encoding detection, CSD titlebar,
-//! explorer drag-drop, keyboard/mouse/wheel navigation, and latency benchmark mode.
+//! k-viewer M2: Single-instance tabbed Korean novel reader with Single/Spread/Scroll layout,
+//! Overlay panels, JSON settings, SQLite history, drag-selection copy, focus mode, and seek bar.
 
+mod canvas;
+mod ipc;
+mod panels;
+
+use canvas::{GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
 use formats::{TextEncoding, TxtDocument, load_txt};
 use gpui::{
-    App, AppContext, Bounds, Context, Element, ElementId, Entity, ExternalPaths, FocusHandle,
-    Focusable, Font, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    PathPromptOptions, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Style, Styled, TextAlign, TextRun, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, WindowTextSystem, div, font, point, px, size,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, Rgba,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, px, size,
 };
 use layout::{
-    LayoutParams, PageHistory, PageSlice, TextMeasurer, find_last_page_start, layout_one_page,
+    LayoutParams, PageHistory, extract_selected_text, find_last_page_start, layout_one_page,
+    layout_spread_page,
 };
-use reader_core::{Settings, TextAlignment, ThemeColors, ThemePreset, parse_hex_color};
-use std::collections::HashMap;
+use reader_core::{
+    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, SectionId, Settings, ThemeColors,
+    ThemePreset, ViewMode, WindowState, parse_hex_color, resolve_anchor_in_text,
+};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use unicode_segmentation::UnicodeSegmentation;
+use std::time::{Duration, Instant, SystemTime};
+use store::{
+    FolderEntry, HistoryStore, RecentFile, RecentFolder, compute_blake3, file_meta,
+    list_folder_entries, load_settings_detailed, load_window_state, reset_settings_only,
+    resolve_data_dir, save_settings_checked, save_window_state,
+};
 
-const MARGIN_X: f32 = 36.0;
-const MARGIN_Y: f32 = 32.0;
-const PAGE_CACHE_LIMIT: usize = 64;
+const TITLEBAR_H: f32 = 44.0;
+const TABBAR_H: f32 = 34.0;
+const FOOTER_H: f32 = 42.0;
+const FOCUS_EDGE_PX: f32 = 12.0;
+const FOCUS_HIDE_DELAY_MS: u64 = 600;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 struct CliArgs {
     file_path: Option<PathBuf>,
-    bench: bool,
+    instance_name: String,
+    m2_verify: bool,
     report_path: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
     let mut args = std::env::args_os().skip(1);
     let mut file_path = None;
-    let mut bench = false;
+    let mut instance_name = "k-viewer-ipc-v1".to_string();
+    let mut m2_verify = false;
     let mut report_path = None;
     while let Some(arg) = args.next() {
-        if arg == "--m1-bench" {
-            bench = true;
+        if arg == "--m2-verify" {
+            m2_verify = true;
         } else if arg == "--report" {
             report_path = args.next().map(PathBuf::from);
+        } else if arg == "--instance" {
+            if let Some(name) = args.next() {
+                instance_name = name.to_string_lossy().into_owned();
+            }
         } else if file_path.is_none() {
             file_path = Some(PathBuf::from(arg));
         }
     }
     CliArgs {
         file_path,
-        bench,
+        instance_name,
+        m2_verify,
         report_path,
     }
 }
 
-fn hex_to_hsla(hex: &str) -> Hsla {
+pub fn hex_to_hsla(hex: &str) -> Hsla {
     let (r, g, b) = parse_hex_color(hex).unwrap_or((0x41, 0x3B, 0x30));
     Rgba {
         r: r as f32 / 255.0,
@@ -64,7 +85,7 @@ fn hex_to_hsla(hex: &str) -> Hsla {
     .into()
 }
 
-fn theme_bar_bg(preset: ThemePreset, colors: &ThemeColors) -> Hsla {
+pub fn theme_bar_bg(preset: ThemePreset, colors: &ThemeColors) -> Hsla {
     match preset {
         ThemePreset::Paper => hex_to_hsla("#FAF8F2"),
         ThemePreset::Light => hex_to_hsla("#FFFFFF"),
@@ -73,8 +94,7 @@ fn theme_bar_bg(preset: ThemePreset, colors: &ThemeColors) -> Hsla {
     }
 }
 
-/// Theme-aware accent color (fixes low-contrast dark-theme active buttons).
-fn theme_accent(preset: ThemePreset) -> Hsla {
+pub fn theme_accent(preset: ThemePreset) -> Hsla {
     match preset {
         ThemePreset::Paper => hex_to_hsla("#276C60"),
         ThemePreset::Light => hex_to_hsla("#216755"),
@@ -103,349 +123,91 @@ fn resolve_korean_font_name(requested: &str, available: &[String]) -> (String, b
     (".SystemUIFont".to_string(), false)
 }
 
-fn make_gpui_font(family: &str, weight: u16) -> Font {
-    let mut f = font(family.to_string());
-    f.weight = FontWeight(weight as f32);
-    f
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftPanelTab {
+    Folder,
+    Recent,
+    Toc,
 }
 
-struct GpuiMeasurer<'a> {
-    ts: &'a WindowTextSystem,
-    font: Font,
-    font_size: Pixels,
-    color: Hsla,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Typo,
+    Colors,
+    Controls,
 }
 
-impl GpuiMeasurer<'_> {
-    fn shape_width(&self, text: &str) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let run = TextRun {
-            len: text.len(),
-            font: self.font.clone(),
-            color: self.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        self.ts
-            .shape_line(
-                SharedString::from(text.to_string()),
-                self.font_size,
-                &[run],
-                None,
-            )
-            .width()
-            .as_f32()
-    }
+pub struct BookTab {
+    pub doc_id: u64,
+    pub path: PathBuf,
+    pub title: String,
+    pub encoding: TextEncoding,
+    pub text: Arc<str>,
+    pub raw_len: u64,
+    pub book_id: Option<i64>,
+    pub history: PageHistory,
+    pub scroll_pixel_offset: f32,
+    pub selection: Option<Range<usize>>,
+    pub encoding_warning: bool,
+    pub session_key: String,
 }
 
-impl TextMeasurer for GpuiMeasurer<'_> {
-    fn measure_text(&mut self, text: &str) -> f32 {
-        self.shape_width(text)
-    }
-
-    fn space_width(&mut self) -> f32 {
-        self.shape_width(" ")
-    }
-
-    fn em_width(&mut self) -> f32 {
-        self.shape_width("가")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LayoutKey {
-    doc_id: u64,
-    col_w_tenths: u32,
-    page_h_tenths: u32,
-    font_family: String,
-    font_weight: u16,
-    font_size_tenths: u32,
-    line_height_tenths: u32,
-    letter_tenths: i32,
-    para_em_tenths: u32,
-    align: u8,
-}
-
-struct CachedLayoutState {
-    key: Option<LayoutKey>,
-    pages: HashMap<usize, PageSlice>,
-    order: Vec<usize>,
-    last_page_end: usize,
-    last_reached_eof: bool,
-    last_page_h: f32,
-    last_col_w: f32,
-}
-
-impl CachedLayoutState {
-    fn new() -> Self {
-        Self {
-            key: None,
-            pages: HashMap::new(),
-            order: Vec::new(),
-            last_page_end: 0,
-            last_reached_eof: true,
-            last_page_h: 600.0,
-            last_col_w: 760.0,
-        }
-    }
-
-    fn ensure_key(&mut self, key: LayoutKey) {
-        if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
-            self.pages.clear();
-            self.order.clear();
-        }
-    }
-
-    fn get(&self, offset: usize) -> Option<&PageSlice> {
-        self.pages.get(&offset)
-    }
-
-    fn insert(&mut self, offset: usize, slice: PageSlice) {
-        if self.pages.contains_key(&offset) {
-            return;
-        }
-        if self.order.len() >= PAGE_CACHE_LIMIT {
-            let evict = self.order.remove(0);
-            self.pages.remove(&evict);
-        }
-        self.order.push(offset);
-        self.pages.insert(offset, slice);
-    }
-}
-
-struct PagePrepaint {
-    slice: PageSlice,
-    font: Font,
-    font_size: Pixels,
-    color: Hsla,
-    letter_px: f32,
-    col_left: f32,
-    top_y: f32,
-}
-
-struct PageCanvas {
-    doc_id: u64,
-    text: Arc<str>,
-    start_offset: usize,
-    font_family: String,
-    font_weight: u16,
-    font_size_px: f32,
-    line_height_mult: f32,
-    letter_px: f32,
-    paragraph_em: f32,
-    max_column_px: f32,
-    alignment: TextAlignment,
-    text_color: Hsla,
-    cache: Arc<Mutex<CachedLayoutState>>,
-}
-
-impl Element for PageCanvas {
-    type RequestLayoutState = ();
-    type PrepaintState = PagePrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = gpui::relative(1.0).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-        let avail_w = (bounds.size.width.as_f32() - MARGIN_X * 2.0).max(160.0);
-        let col_w = avail_w.min(self.max_column_px);
-        let col_left = bounds.origin.x.as_f32() + ((bounds.size.width.as_f32() - col_w) * 0.5);
-        let top_y = bounds.origin.y.as_f32() + MARGIN_Y;
-        let line_h = (self.font_size_px * self.line_height_mult)
-            .round()
-            .max(12.0);
-        let page_h = (bounds.size.height.as_f32() - MARGIN_Y * 2.0).max(line_h);
-
-        let key = LayoutKey {
-            doc_id: self.doc_id,
-            col_w_tenths: (col_w * 10.0).round() as u32,
-            page_h_tenths: (page_h * 10.0).round() as u32,
-            font_family: self.font_family.clone(),
-            font_weight: self.font_weight,
-            font_size_tenths: (self.font_size_px * 10.0).round() as u32,
-            line_height_tenths: (self.line_height_mult * 10.0).round() as u32,
-            letter_tenths: (self.letter_px * 10.0).round() as i32,
-            para_em_tenths: (self.paragraph_em * 10.0).round() as u32,
-            align: match self.alignment {
-                TextAlignment::Left => 0,
-                TextAlignment::Justify => 1,
-            },
-        };
-
-        let gpui_font = make_gpui_font(&self.font_family, self.font_weight);
-        let font_size = px(self.font_size_px);
-
-        let slice = {
-            let mut guard = self.cache.lock().expect("cache lock");
-            guard.ensure_key(key);
-            guard.last_page_h = page_h;
-            guard.last_col_w = col_w;
-            let cached = guard.get(self.start_offset).cloned();
-            let s = match cached {
-                Some(hit) => hit,
-                None => {
-                    let params = LayoutParams {
-                        column_width: col_w,
-                        line_height: line_h,
-                        letter_px: self.letter_px,
-                        paragraph_gap_px: (self.font_size_px * self.paragraph_em).round(),
-                        indent_px: 0.0,
-                        alignment: self.alignment,
-                        wrap: reader_core::WrapPolicy::Word,
-                    };
-                    let mut measurer = GpuiMeasurer {
-                        ts: window.text_system(),
-                        font: gpui_font.clone(),
-                        font_size,
-                        color: self.text_color,
-                    };
-                    let computed = layout_one_page(
-                        &self.text,
-                        self.start_offset,
-                        page_h,
-                        &params,
-                        &mut measurer,
-                    );
-                    guard.insert(self.start_offset, computed.clone());
-                    computed
-                }
-            };
-            guard.last_page_end = s.end_offset;
-            guard.last_reached_eof = s.reached_eof;
-            s
-        };
-
-        PagePrepaint {
-            slice,
-            font: gpui_font,
-            font_size,
-            color: self.text_color,
-            letter_px: self.letter_px,
-            col_left,
-            top_y,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        for line in &prepaint.slice.lines {
-            let ly = prepaint.top_y + line.y;
-            for seg in &line.segments {
-                if seg.is_space {
-                    continue;
-                }
-                if prepaint.letter_px.abs() < f32::EPSILON {
-                    let run = TextRun {
-                        len: seg.text.len(),
-                        font: prepaint.font.clone(),
-                        color: prepaint.color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(seg.text.clone()),
-                        prepaint.font_size,
-                        &[run],
-                        None,
-                    );
-                    let _ = shaped.paint(
-                        point(px(prepaint.col_left + seg.x), px(ly)),
-                        px(line.height),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                } else {
-                    let mut gx = prepaint.col_left + seg.x;
-                    for g in seg.text.graphemes(true) {
-                        let run = TextRun {
-                            len: g.len(),
-                            font: prepaint.font.clone(),
-                            color: prepaint.color,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(g.to_string()),
-                            prepaint.font_size,
-                            &[run],
-                            None,
-                        );
-                        let gw = shaped.width().as_f32();
-                        let _ = shaped.paint(
-                            point(px(gx), px(ly)),
-                            px(line.height),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                        gx += gw + prepaint.letter_px;
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct KViewerApp {
+pub struct KViewerApp {
     focus_handle: FocusHandle,
-    doc: Option<TxtDocument>,
-    doc_id: u64,
-    history: PageHistory,
-    settings: Settings,
-    resolved_font: String,
-    cache: Arc<Mutex<CachedLayoutState>>,
-    error_banner: Option<String>,
-    encoding_warning: bool,
-    mouse_down_pos: Option<Point<Pixels>>,
+    pub data_dir: PathBuf,
+    pub settings_path: PathBuf,
+    pub state_path: PathBuf,
+    pub history_db: Option<HistoryStore>,
+    pub settings: Settings,
+    raw_settings_root: serde_json_holder::JsonValue,
+    settings_mtime: Option<SystemTime>,
+    saved_settings_snapshot: Option<Settings>,
+    saved_anchor_snapshot: Option<usize>,
+    pub keymap: KeyMap,
+    pub resolved_font: String,
+    pub tabs: Vec<BookTab>,
+    pub active_tab: usize,
+    next_doc_id: u64,
+    pub left_panel_open: bool,
+    pub left_tab: LeftPanelTab,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub current_folder: Option<PathBuf>,
+    pub folder_entries: Vec<FolderEntry>,
+    pub recent_files: Vec<RecentFile>,
+    pub recent_folders: Vec<RecentFolder>,
+    pub status_banner: Option<String>,
+    pub error_banner: Option<String>,
+    pub layout_state: Arc<Mutex<SharedLayoutState>>,
+    drag_start: Option<(Point<Pixels>, Option<usize>)>,
+    focus_show_top: bool,
+    focus_show_bottom: bool,
+    focus_tools_pinned: bool,
+    focus_leave_top_at: Option<Instant>,
+    focus_leave_bottom_at: Option<Instant>,
+    dirty_progress_at: Option<Instant>,
+    seekbar_width: f32,
+    seekbar_left: f32,
     stage_width: f32,
-    bench_mode: bool,
-    bench_report: Option<PathBuf>,
+    verify_mode: bool,
+    verify_report: Option<PathBuf>,
+    ipc_pipe_name: String,
+    _ipc_guard: Option<ipc::SingleInstanceGuard>,
     start_instant: Instant,
     frame_count: usize,
-    bench_done: bool,
+    verify_done: bool,
+}
+
+mod serde_json_holder {
+    // Re-exported through store::SettingsLoadResult.raw_root without adding serde_json to apps/k-viewer directly.
+    #[derive(Debug, Clone)]
+    pub struct JsonValue(pub std::sync::Arc<std::sync::Mutex<Option<store::SettingsLoadResult>>>);
+
+    impl JsonValue {
+        pub fn new(res: store::SettingsLoadResult) -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Some(res))))
+        }
+    }
 }
 
 impl Focusable for KViewerApp {
@@ -458,70 +220,360 @@ impl KViewerApp {
     fn new(
         focus_handle: FocusHandle,
         initial_path: Option<PathBuf>,
-        bench_mode: bool,
-        bench_report: Option<PathBuf>,
+        ipc_pipe_name: String,
+        ipc_guard: Option<ipc::SingleInstanceGuard>,
+        verify_mode: bool,
+        verify_report: Option<PathBuf>,
         start_instant: Instant,
     ) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let data_dir = resolve_data_dir(exe_dir.as_deref(), local_app_data.as_deref());
+        let settings_path = data_dir.join("settings.json");
+        let state_path = data_dir.join("state.json");
+        let db_path = data_dir.join("history.sqlite3");
+
+        let loaded = load_settings_detailed(&settings_path);
+        let settings = loaded.settings.clone();
+        let settings_mtime = loaded.mtime;
+        let mut status_banner = loaded.parse_error.clone();
+        if status_banner.is_none() && !loaded.warnings.is_empty() {
+            status_banner = Some(loaded.warnings.join(" "));
+        }
+        let (keymap, conflicts) = KeyMap::from_settings(&settings);
+        if !conflicts.is_empty() {
+            let c = &conflicts[0];
+            status_banner = Some(format!(
+                "단축키 중복: '{}' ({} / {})",
+                c.combo, c.first_command, c.second_command
+            ));
+        }
+
+        let history_db = match HistoryStore::open(&db_path) {
+            Ok(db) => Some(db),
+            Err(err) => {
+                status_banner = Some(format!("독서 기록 DB 읽기 전용/세션 모드: {err}"));
+                None
+            }
+        };
+
         let mut app = Self {
             focus_handle,
-            doc: None,
-            doc_id: 0,
-            history: PageHistory::new(),
-            settings: Settings::default(),
+            data_dir,
+            settings_path,
+            state_path,
+            history_db,
+            settings,
+            raw_settings_root: serde_json_holder::JsonValue::new(loaded),
+            settings_mtime,
+            saved_settings_snapshot: None,
+            saved_anchor_snapshot: None,
+            keymap,
             resolved_font: String::new(),
-            cache: Arc::new(Mutex::new(CachedLayoutState::new())),
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_doc_id: 1,
+            left_panel_open: false,
+            left_tab: LeftPanelTab::Recent,
+            settings_open: false,
+            settings_tab: SettingsTab::Typo,
+            current_folder: None,
+            folder_entries: Vec::new(),
+            recent_files: Vec::new(),
+            recent_folders: Vec::new(),
+            status_banner,
             error_banner: None,
-            encoding_warning: false,
-            mouse_down_pos: None,
-            stage_width: 1080.0,
-            bench_mode,
-            bench_report,
+            layout_state: Arc::new(Mutex::new(SharedLayoutState::new())),
+            drag_start: None,
+            focus_show_top: false,
+            focus_show_bottom: false,
+            focus_tools_pinned: false,
+            focus_leave_top_at: None,
+            focus_leave_bottom_at: None,
+            dirty_progress_at: None,
+            seekbar_width: 300.0,
+            seekbar_left: 0.0,
+            stage_width: 1180.0,
+            verify_mode,
+            verify_report,
+            ipc_pipe_name,
+            _ipc_guard: ipc_guard,
             start_instant,
             frame_count: 0,
-            bench_done: false,
+            verify_done: false,
         };
+
+        app.refresh_recent_lists();
         if let Some(p) = initial_path {
-            app.open_path(&p, None);
+            app.open_or_focus_tab(&p, None);
         }
         app
     }
 
-    fn ensure_font_resolved(&mut self, window: &Window) {
+    pub fn top_chrome_height(&self) -> f32 {
+        if self.settings.view.chrome == ChromeMode::Focus {
+            return 0.0;
+        }
+        TITLEBAR_H + if self.tabs.len() >= 2 { TABBAR_H } else { 0.0 }
+    }
+
+    pub fn ensure_font_resolved(&mut self, window: &Window) {
         let available = window.text_system().all_font_names();
         let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
         self.resolved_font = resolved;
     }
 
-    fn open_path(&mut self, path: &Path, override_enc: Option<TextEncoding>) {
-        match load_txt(path, override_enc) {
-            Ok(doc) => {
-                let keep_offset = if self.doc.as_ref().and_then(|d| d.path.as_deref()) == Some(path)
-                {
-                    self.history.current_start().min(doc.text.len())
-                } else {
-                    0
-                };
-                self.doc_id += 1;
-                self.encoding_warning = !doc.detection.confident || doc.detection.had_replacement;
-                self.doc = Some(doc);
-                self.error_banner = None;
-                self.history.reset_to_offset(keep_offset);
-                if let Ok(mut g) = self.cache.lock() {
-                    g.pages.clear();
-                    g.order.clear();
-                }
-            }
+    fn refresh_recent_lists(&mut self) {
+        if let Some(db) = &self.history_db {
+            self.recent_files = db.list_recent_files(20).unwrap_or_default();
+            self.recent_folders = db.list_recent_folders(20).unwrap_or_default();
+        } else {
+            self.recent_files.clear();
+            self.recent_folders.clear();
+        }
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut BookTab> {
+        self.tabs.get_mut(self.active_tab)
+    }
+
+    fn active_tab_ref(&self) -> Option<&BookTab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn current_layout_params(&self, col_w: f32) -> LayoutParams {
+        LayoutParams {
+            column_width: col_w,
+            line_height: (self.settings.font.size_px * self.settings.font.line_height)
+                .round()
+                .max(12.0),
+            letter_px: self.settings.font.letter_px,
+            paragraph_gap_px: (self.settings.font.size_px * self.settings.font.paragraph_em)
+                .round(),
+            indent_px: self.settings.font.size_px * self.settings.font.indent_em,
+            alignment: self.settings.view.alignment,
+            wrap: self.settings.font.wrap,
+        }
+    }
+
+    pub fn open_or_focus_tab(&mut self, path: &Path, override_enc: Option<TextEncoding>) {
+        // Normalize comparison path for duplicate-tab detection (D11 / T21).
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if override_enc.is_none()
+            && let Some(idx) = self.tabs.iter().position(|t| {
+                let tc = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+                tc == canonical
+            })
+        {
+            self.save_active_progress_now();
+            self.active_tab = idx;
+            self.error_banner = None;
+            return;
+        }
+
+        let doc: TxtDocument = match load_txt(path, override_enc) {
+            Ok(d) => d,
             Err(err) => {
                 let name = path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
                 self.error_banner = Some(format!("'{name}' 열기 실패: {err}"));
+                return;
             }
+        };
+
+        self.save_active_progress_now();
+        let path_str = canonical.to_string_lossy().into_owned();
+        let (size, mtime) = file_meta(&canonical).unwrap_or((doc.raw_len as i64, 0));
+
+        // Fast candidate progress lookup before background BLAKE3 completes.
+        let mut book_id = None;
+        let mut initial_offset = 0usize;
+        if let Some(db) = &self.history_db
+            && let Some(bid) = db.lookup_by_path(&path_str, size, mtime)
+        {
+            book_id = Some(bid);
+            if let Ok(Some(prog)) = db.load_progress(bid) {
+                let (off, _) = resolve_anchor_in_text(&doc.text, &prog.anchor);
+                initial_offset = off;
+            }
+        }
+
+        let mut history = PageHistory::new();
+        history.reset_to_offset(initial_offset);
+
+        let doc_id = self.next_doc_id;
+        self.next_doc_id += 1;
+        let encoding_warning = !doc.detection.confident || doc.detection.had_replacement;
+        let tab = BookTab {
+            doc_id,
+            path: canonical.clone(),
+            title: doc.title,
+            encoding: doc.encoding,
+            text: doc.text,
+            raw_len: doc.raw_len,
+            book_id,
+            history,
+            scroll_pixel_offset: 0.0,
+            selection: None,
+            encoding_warning,
+            session_key: format!("sess-{doc_id}"),
+        };
+
+        if override_enc.is_some() && !self.tabs.is_empty() {
+            let keep = self.tabs[self.active_tab].history.current_start();
+            let mut t = tab;
+            t.history.reset_to_offset(keep.min(t.text.len()));
+            self.tabs[self.active_tab] = t;
+        } else {
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+        }
+
+        self.error_banner = None;
+        if let Ok(mut st) = self.layout_state.lock() {
+            st.columns.clear();
+        }
+        // Compute BLAKE3 synchronously only for quick local indexing in small files; for > 4 MiB skip blocking.
+        if doc.raw_len <= 4 * 1024 * 1024 {
+            self.finalize_book_hash(&canonical, size, mtime, doc_id);
         }
     }
 
-    fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+    fn finalize_book_hash(&mut self, path: &Path, size: i64, mtime: i64, doc_id: u64) {
+        let Ok(hash) = compute_blake3(path) else {
+            return;
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.doc_id == doc_id) else {
+            return;
+        };
+        let title = self.tabs[tab_idx].title.clone();
+        let enc = self.tabs[tab_idx].encoding.label().to_string();
+        let sess = self.tabs[tab_idx].session_key.clone();
+        let cur_offset = self.tabs[tab_idx].history.current_start();
+
+        if let Some(db) = self.history_db.as_mut()
+            && let Ok(bid) =
+                db.upsert_book_with_hash(&hash, &path_str, size, mtime, &title, Some(&enc))
+        {
+            self.tabs[tab_idx].book_id = Some(bid);
+            // If moved/renamed file had prior progress and we haven't moved off 0 yet, restore it.
+            if cur_offset == 0
+                && let Ok(Some(prog)) = db.load_progress(bid)
+            {
+                let (off, _) = resolve_anchor_in_text(&self.tabs[tab_idx].text, &prog.anchor);
+                if off > 0 {
+                    self.tabs[tab_idx].history.reset_to_offset(off);
+                }
+            } else {
+                let _ = db.commit_pending(&sess, bid, cur_offset as i64);
+            }
+            self.refresh_recent_lists();
+        }
+    }
+
+    fn save_active_progress_now(&mut self) {
+        self.dirty_progress_at = None;
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let offset = tab.history.current_start();
+        let anchor = Anchor::from_text(SectionId::txt_main(), &tab.text, offset);
+        let Some(db) = &self.history_db else {
+            return;
+        };
+        if let Some(bid) = tab.book_id {
+            let _ = db.save_progress(bid, &anchor, offset as i64);
+        } else {
+            let (size, mtime) = file_meta(&tab.path).unwrap_or((tab.raw_len as i64, 0));
+            let _ = db.save_pending(
+                &tab.session_key,
+                &tab.path.to_string_lossy(),
+                size,
+                mtime,
+                &anchor,
+            );
+        }
+    }
+
+    fn save_window_state_now(&self, window: &Window) {
+        let sz = window.viewport_size();
+        let ws = WindowState {
+            width: sz.width.as_f32(),
+            height: sz.height.as_f32(),
+            x: None,
+            y: None,
+            maximized: false,
+            open_tabs: self
+                .tabs
+                .iter()
+                .map(|t| t.path.to_string_lossy().into_owned())
+                .collect(),
+            active_tab_path: self
+                .active_tab_ref()
+                .map(|t| t.path.to_string_lossy().into_owned()),
+        };
+        let _ = save_window_state(&self.state_path, &ws);
+    }
+
+    fn mark_progress_dirty(&mut self) {
+        self.dirty_progress_at = Some(Instant::now());
+    }
+
+    pub fn open_folder(&mut self, dir: PathBuf) {
+        self.folder_entries = list_folder_entries(&dir);
+        self.current_folder = Some(dir.clone());
+        if let Some(db) = &self.history_db {
+            let _ = db.record_recent_folder(&dir);
+            self.refresh_recent_lists();
+        }
+        self.left_tab = LeftPanelTab::Folder;
+        self.left_panel_open = true;
+    }
+
+    pub fn remove_recent_file(&mut self, book_id: i64) {
+        if let Some(db) = &self.history_db {
+            let _ = db.remove_recent_file(book_id);
+            self.refresh_recent_lists();
+        }
+    }
+
+    pub fn remove_recent_folder(&mut self, path: &str) {
+        if let Some(db) = &self.history_db {
+            let _ = db.remove_recent_folder(path);
+            self.refresh_recent_lists();
+        }
+    }
+
+    pub fn switch_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active_tab {
+            return;
+        }
+        self.save_active_progress_now();
+        self.active_tab = idx;
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if idx == self.active_tab {
+            self.save_active_progress_now();
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            self.left_panel_open = false;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -533,7 +585,7 @@ impl KViewerApp {
                 && let Some(first) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |app, cx| {
-                    app.open_path(&first, None);
+                    app.open_or_focus_tab(&first, None);
                     cx.notify();
                 });
             }
@@ -541,224 +593,362 @@ impl KViewerApp {
         .detach();
     }
 
-    fn reload_with_encoding(&mut self, enc: TextEncoding) {
-        if let Some(path) = self.doc.as_ref().and_then(|d| d.path.clone()) {
-            self.open_path(&path, Some(enc));
+    pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("폴더 열기")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_folder(first);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reload_encoding(&mut self, enc: TextEncoding) {
+        if let Some(path) = self.active_tab_ref().map(|t| t.path.clone()) {
+            self.open_or_focus_tab(&path, Some(enc));
         }
     }
 
-    fn layout_params_snapshot(&self, col_w: f32) -> LayoutParams {
-        LayoutParams {
-            column_width: col_w,
-            line_height: (self.settings.font.size_px * self.settings.font.line_height)
-                .round()
-                .max(12.0),
-            letter_px: self.settings.font.letter_px,
-            paragraph_gap_px: (self.settings.font.size_px * self.settings.font.paragraph_em)
-                .round(),
-            indent_px: 0.0,
-            alignment: self.settings.view.alignment,
-            wrap: reader_core::WrapPolicy::Word,
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        self.settings.view.mode = mode;
+        if let Some(tab) = self.active_tab_mut() {
+            let keep = tab.history.current_start();
+            tab.history.reset_to_offset(keep);
+            tab.scroll_pixel_offset = 0.0;
         }
     }
 
-    fn next_page(&mut self) {
-        if self.doc.is_none() {
-            return;
-        }
-        let (end_offset, reached_eof) = self
-            .cache
-            .lock()
-            .map(|g| (g.last_page_end, g.last_reached_eof))
-            .unwrap_or((0, true));
-        if !reached_eof {
-            self.history.advance_to(end_offset);
-        }
-    }
-
-    fn prev_page(&mut self) {
-        if self.doc.is_none() {
-            return;
-        }
-        let _ = self.history.go_prev();
-    }
-
-    fn go_home(&mut self) {
-        if self.doc.is_some() {
-            self.history.go_home();
-        }
-    }
-
-    fn go_end(&mut self, window: &Window) {
-        let Some(doc) = &self.doc else {
-            return;
-        };
-        let (col_w, page_h) = self
-            .cache
-            .lock()
-            .map(|g| (g.last_col_w, g.last_page_h))
-            .unwrap_or((760.0, 600.0));
-        let params = self.layout_params_snapshot(col_w);
-        let mut measurer = GpuiMeasurer {
-            ts: window.text_system(),
-            font: make_gpui_font(&self.resolved_font, self.settings.font.weight),
-            font_size: px(self.settings.font.size_px),
-            color: hex_to_hsla(&self.settings.theme.active_colors().text),
-        };
-        let last_start = find_last_page_start(&doc.text, page_h, &params, &mut measurer);
-        self.history.reset_to_offset(last_start);
-    }
-
-    fn adjust_font_size(&mut self, delta: f32) {
+    pub fn adjust_font_size(&mut self, delta: f32) {
         self.settings.font.size_px = (self.settings.font.size_px + delta).clamp(12.0, 60.0);
-        // Preserve current sentence anchor across font change.
-        let keep = self.history.current_start();
-        self.history.reset_to_offset(keep);
+        if let Some(tab) = self.active_tab_mut() {
+            let keep = tab.history.current_start();
+            tab.history.reset_to_offset(keep);
+        }
     }
 
-    fn run_m1_bench(&self, window: &Window) {
-        let Some(doc) = &self.doc else {
+    fn open_settings(&mut self) {
+        if self.settings_open {
+            return;
+        }
+        self.saved_settings_snapshot = Some(self.settings.clone());
+        self.saved_anchor_snapshot = self.active_tab_ref().map(|t| t.history.current_start());
+        self.settings_open = true;
+    }
+
+    pub fn close_settings(&mut self, revert: bool, window: &Window) {
+        if !self.settings_open {
+            return;
+        }
+        if revert {
+            if let Some(prev) = self.saved_settings_snapshot.take() {
+                self.settings = prev;
+            }
+            if let (Some(off), Some(tab)) =
+                (self.saved_anchor_snapshot.take(), self.active_tab_mut())
+            {
+                tab.history.reset_to_offset(off);
+            }
+        } else {
+            self.saved_settings_snapshot = None;
+            self.saved_anchor_snapshot = None;
+            self.save_settings_to_disk(false);
+        }
+        let available = window.text_system().all_font_names();
+        let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
+        self.resolved_font = resolved;
+        self.settings_open = false;
+    }
+
+    fn save_settings_to_disk(&mut self, force: bool) {
+        if let Ok(mut guard) = self.raw_settings_root.0.lock()
+            && let Some(loaded) = guard.as_mut()
+        {
+            match save_settings_checked(
+                &self.settings_path,
+                &self.settings,
+                &mut loaded.raw_root,
+                self.settings_mtime,
+                force,
+            ) {
+                Ok(new_mtime) => {
+                    self.settings_mtime = new_mtime;
+                    let (km, conflicts) = KeyMap::from_settings(&self.settings);
+                    if conflicts.is_empty() {
+                        self.keymap = km;
+                        self.status_banner = None;
+                    } else {
+                        self.status_banner = Some(format!(
+                            "단축키 중복: '{}' ({} / {})",
+                            conflicts[0].combo,
+                            conflicts[0].first_command,
+                            conflicts[0].second_command
+                        ));
+                    }
+                }
+                Err(store::StoreError::ExternalConflict) => {
+                    self.status_banner = Some(
+                        "settings.json이 외부에서 변경되었습니다. '다시 읽기'를 눌러주세요.".into(),
+                    );
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("설정 저장 실패: {err}"));
+                }
+            }
+        }
+    }
+
+    pub fn reload_settings_from_disk(&mut self, window: &Window) {
+        let loaded = load_settings_detailed(&self.settings_path);
+        if let Some(err) = loaded.parse_error {
+            self.status_banner = Some(err);
+            return;
+        }
+        let (km, conflicts) = KeyMap::from_settings(&loaded.settings);
+        if !conflicts.is_empty() {
+            self.status_banner = Some(format!(
+                "단축키 중복으로 직전 키 맵 유지: '{}' ({} / {})",
+                conflicts[0].combo, conflicts[0].first_command, conflicts[0].second_command
+            ));
+        } else {
+            self.keymap = km;
+            self.status_banner = Some("설정을 다시 읽었습니다.".into());
+        }
+        self.settings = loaded.settings.clone();
+        self.settings_mtime = loaded.mtime;
+        self.raw_settings_root = serde_json_holder::JsonValue::new(loaded);
+        let available = window.text_system().all_font_names();
+        let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
+        self.resolved_font = resolved;
+    }
+
+    pub fn reset_settings_only(&mut self, window: &Window) {
+        match reset_settings_only(&self.settings_path) {
+            Ok(loaded) => {
+                self.settings = loaded.settings.clone();
+                self.settings_mtime = loaded.mtime;
+                let (km, _) = KeyMap::from_settings(&self.settings);
+                self.keymap = km;
+                self.raw_settings_root = serde_json_holder::JsonValue::new(loaded);
+                self.status_banner = Some("설정만 초기화했습니다 (독서 기록 보존됨).".into());
+                let available = window.text_system().all_font_names();
+                let (resolved, _) =
+                    resolve_korean_font_name(&self.settings.font.family, &available);
+                self.resolved_font = resolved;
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("설정 초기화 실패: {err}"));
+            }
+        }
+    }
+
+    pub fn clear_history_only(&mut self) {
+        if let Some(db) = &self.history_db {
+            let _ = db.clear_history();
+            for tab in &mut self.tabs {
+                tab.book_id = None;
+            }
+            self.refresh_recent_lists();
+            self.status_banner = Some("독서 기록만 삭제했습니다 (설정 보존됨).".into());
+        }
+    }
+
+    fn next_screen(&mut self) {
+        let (end_offset, reached_eof, page_h) = self
+            .layout_state
+            .lock()
+            .map(|st| (st.last_end_offset, st.last_reached_eof, st.last_page_h))
+            .unwrap_or((0, true, 600.0));
+        let mode = self.settings.view.mode;
+        let line_h = (self.settings.font.size_px * self.settings.font.line_height).round();
+        let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        let startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
-        let (col_w, page_h) = self
-            .cache
-            .lock()
-            .map(|g| (g.last_col_w, g.last_page_h))
-            .unwrap_or((760.0, 600.0));
-        let params = self.layout_params_snapshot(col_w);
-        let mut measurer = GpuiMeasurer {
-            ts: window.text_system(),
-            font: make_gpui_font(&self.resolved_font, self.settings.font.weight),
-            font_size: px(self.settings.font.size_px),
-            color: hex_to_hsla(&self.settings.theme.active_colors().text),
-        };
-
-        let mut miss_ms = Vec::with_capacity(100);
-        let mut starts = vec![0usize];
-        let mut page_cache: HashMap<usize, PageSlice> = HashMap::new();
-        let mut offset = 0usize;
-        for _ in 0..100 {
-            let t0 = Instant::now();
-            let page = layout_one_page(&doc.text, offset, page_h, &params, &mut measurer);
-            miss_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            let eof = page.reached_eof;
-            let next = page.end_offset;
-            page_cache.insert(offset, page);
-            if eof {
-                break;
+        tab.selection = None;
+        if mode == ViewMode::Scroll {
+            if !reached_eof {
+                tab.scroll_pixel_offset =
+                    (tab.scroll_pixel_offset + (page_h - line_h).max(line_h)).min(page_h * 0.5);
+                tab.history.advance_to(end_offset);
+                tab.scroll_pixel_offset = 0.0;
             }
-            starts.push(next);
-            offset = next;
+        } else if !reached_eof {
+            tab.history.advance_to(end_offset);
         }
+        self.mark_progress_dirty();
+    }
 
-        let mut hit_ms = Vec::with_capacity(100);
-        for &s in starts.iter().rev().take(100) {
-            let t0 = Instant::now();
-            let _ = page_cache.get(&s);
-            hit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        let pct = |samples: &mut [f64], p: f64| -> f64 {
-            if samples.is_empty() {
-                return 0.0;
-            }
-            samples.sort_by(f64::total_cmp);
-            let idx = ((samples.len() - 1) as f64 * p).round() as usize;
-            samples[idx]
+    fn prev_screen(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
         };
+        tab.selection = None;
+        tab.scroll_pixel_offset = 0.0;
+        let _ = tab.history.go_prev();
+        self.mark_progress_dirty();
+    }
 
-        let miss_p50 = pct(&mut miss_ms, 0.50);
-        let miss_p95 = pct(&mut miss_ms, 0.95);
-        let miss_max = pct(&mut miss_ms, 1.00);
-        let hit_p50 = pct(&mut hit_ms, 0.50);
-        let hit_p95 = pct(&mut hit_ms, 0.95);
-        let hit_max = pct(&mut hit_ms, 1.00);
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_ref() else {
+            return;
+        };
+        let Some(range) = tab.selection.clone() else {
+            return;
+        };
+        let text = extract_selected_text(&tab.text, range);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_banner = Some("선택한 본문을 복사했습니다.".into());
+        }
+    }
 
-        let data_dir = store::resolve_data_dir(
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .as_deref(),
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .as_deref(),
-        );
-        let report = format!(
-            "=== k-viewer M1 Benchmark Report ===\n\
-             title: {}\n\
-             data_dir: {}\n\
-             raw_bytes: {}\n\
-             utf8_bytes: {}\n\
-             encoding: {}\n\
-             sparse_index_entries: {}\n\
-             scale_factor: {:.2}\n\
-             startup_to_first_body_ms: {:.2}\n\
-             miss_samples: {}\n\
-             miss_p50_ms: {:.3}\n\
-             miss_p95_ms: {:.3}\n\
-             miss_max_ms: {:.3}\n\
-             hit_samples: {}\n\
-             hit_p50_ms: {:.3}\n\
-             hit_p95_ms: {:.3}\n\
-             hit_max_ms: {:.3}\n",
-            doc.title,
-            data_dir.display(),
-            doc.raw_len,
-            doc.text.len(),
-            doc.encoding.label(),
-            doc.line_index.len(),
-            window.scale_factor(),
-            startup_ms,
-            miss_ms.len(),
-            miss_p50,
-            miss_p95,
-            miss_max,
-            hit_ms.len(),
-            hit_p50,
-            hit_p95,
-            hit_max,
-        );
-        print!("{report}");
-        if let Some(path) = &self.bench_report {
-            let _ = std::fs::write(path, &report);
+    fn toggle_focus_mode(&mut self) {
+        self.settings.view.chrome = match self.settings.view.chrome {
+            ChromeMode::Normal => ChromeMode::Focus,
+            ChromeMode::Focus => ChromeMode::Normal,
+        };
+        self.focus_show_top = false;
+        self.focus_show_bottom = false;
+        self.focus_tools_pinned = false;
+        self.save_settings_to_disk(false);
+    }
+
+    fn run_zone_action(&mut self, action: MouseZoneAction) {
+        match action {
+            MouseZoneAction::PrevScreen => self.prev_screen(),
+            MouseZoneAction::NextScreen => self.next_screen(),
+            MouseZoneAction::ToggleTools => {
+                if self.settings.view.chrome == ChromeMode::Focus {
+                    self.focus_tools_pinned = !self.focus_tools_pinned;
+                    self.focus_show_top = self.focus_tools_pinned;
+                    self.focus_show_bottom = self.focus_tools_pinned;
+                }
+            }
+            MouseZoneAction::None => {}
+        }
+    }
+
+    fn dispatch_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Open => self.prompt_open_file(cx),
+            Action::OpenFolder => self.prompt_open_folder(cx),
+            Action::Recent => {
+                self.refresh_recent_lists();
+                self.left_tab = LeftPanelTab::Recent;
+                self.left_panel_open =
+                    !self.left_panel_open || self.left_tab != LeftPanelTab::Recent;
+            }
+            Action::Copy => self.copy_selection(cx),
+            Action::CloseTab => self.close_tab(self.active_tab),
+            Action::NextTab => {
+                if self.tabs.len() >= 2 {
+                    self.switch_tab((self.active_tab + 1) % self.tabs.len());
+                }
+            }
+            Action::PrevTab => {
+                if self.tabs.len() >= 2 {
+                    let next = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                    self.switch_tab(next);
+                }
+            }
+            Action::PrevScreen | Action::Up => self.prev_screen(),
+            Action::NextScreen | Action::Down => self.next_screen(),
+            Action::Home => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.history.go_home();
+                    tab.scroll_pixel_offset = 0.0;
+                }
+                self.mark_progress_dirty();
+            }
+            Action::End => {
+                let (col_w, page_h) = self
+                    .layout_state
+                    .lock()
+                    .map(|st| (st.last_col_w, st.last_page_h))
+                    .unwrap_or((760.0, 600.0));
+                let params = self.current_layout_params(col_w);
+                let color = hex_to_hsla(&self.settings.theme.active_colors().text);
+                let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
+                let fs = px(self.settings.font.size_px);
+                let last_start = if let Some(tab) = self.active_tab_ref() {
+                    let mut m = GpuiMeasurer {
+                        ts: window.text_system(),
+                        font,
+                        font_size: fs,
+                        color,
+                    };
+                    find_last_page_start(&tab.text, page_h, &params, &mut m)
+                } else {
+                    0
+                };
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.history.reset_to_offset(last_start);
+                    tab.scroll_pixel_offset = 0.0;
+                }
+                self.mark_progress_dirty();
+            }
+            Action::FontUp => self.adjust_font_size(1.0),
+            Action::FontDown => self.adjust_font_size(-1.0),
+            Action::FontReset => {
+                self.settings.font.size_px = 20.0;
+                if let Some(tab) = self.active_tab_mut() {
+                    let keep = tab.history.current_start();
+                    tab.history.reset_to_offset(keep);
+                }
+            }
+            Action::ModeSingle => self.set_view_mode(ViewMode::Single),
+            Action::ModeSpread => self.set_view_mode(ViewMode::Spread),
+            Action::ModeScroll => self.set_view_mode(ViewMode::Scroll),
+            Action::ToggleSettings => {
+                if self.settings_open {
+                    self.close_settings(true, window);
+                } else {
+                    self.open_settings();
+                }
+            }
+            Action::ToggleToc => {
+                self.left_tab = LeftPanelTab::Toc;
+                self.left_panel_open = !self.left_panel_open;
+            }
+            Action::ToggleFocus => self.toggle_focus_mode(),
+            Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools),
+            Action::ToggleFullscreen => window.toggle_fullscreen(),
+            Action::Cancel => {
+                if self.settings_open {
+                    self.close_settings(true, window);
+                } else if self.left_panel_open {
+                    self.left_panel_open = false;
+                } else if self.error_banner.is_some() || self.status_banner.is_some() {
+                    self.error_banner = None;
+                    self.status_banner = None;
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            }
+            _ => {}
         }
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let key = ks.key.as_str();
-        let ctrl = ks.modifiers.control;
-        let shift = ks.modifiers.shift;
-
-        match (ctrl, shift, key) {
-            (true, false, "o") => self.prompt_open_file(cx),
-            (true, false, "home") => self.go_home(),
-            (true, false, "end") => self.go_end(window),
-            (true, false, "=") | (true, true, "+") | (true, false, "+") => {
-                self.adjust_font_size(1.0)
-            }
-            (true, false, "-") => self.adjust_font_size(-1.0),
-            (true, false, "0") => {
-                self.settings.font.size_px = 20.0;
-                let keep = self.history.current_start();
-                self.history.reset_to_offset(keep);
-            }
-            (false, false, "right") | (false, false, "pagedown") | (false, false, "down") => {
-                self.next_page()
-            }
-            (false, false, "left") | (false, false, "pageup") | (false, false, "up") => {
-                self.prev_page()
-            }
-            (false, false, "space") => self.next_page(),
-            (false, true, "space") => self.prev_page(),
-            (false, false, "escape") => {
-                self.error_banner = None;
-                self.encoding_warning = false;
-            }
-            _ => return,
+        if let Some(action) = self.keymap.resolve(
+            ks.modifiers.control,
+            ks.modifiers.shift,
+            ks.modifiers.alt,
+            &ks.key,
+        ) {
+            self.dispatch_action(action, window, cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn handle_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
@@ -771,29 +961,186 @@ impl KViewerApp {
         }
         if ev.modifiers.control {
             self.adjust_font_size(if dy > 0.0 { 1.0 } else { -1.0 });
+        } else if self.settings.view.mode == ViewMode::Scroll {
+            let page_h = self
+                .layout_state
+                .lock()
+                .map(|st| st.last_page_h)
+                .unwrap_or(600.0);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.scroll_pixel_offset -= dy * 48.0;
+                if tab.scroll_pixel_offset >= page_h * 0.45 {
+                    tab.scroll_pixel_offset = 0.0;
+                    self.next_screen();
+                } else if tab.scroll_pixel_offset < 0.0 {
+                    tab.scroll_pixel_offset = 0.0;
+                    self.prev_screen();
+                }
+            }
         } else if dy < 0.0 {
-            self.next_page();
+            self.next_screen();
         } else {
-            self.prev_page();
+            self.prev_screen();
         }
         cx.notify();
     }
 
-    fn tool_btn(
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.settings.view.chrome == ChromeMode::Focus && !self.focus_tools_pinned {
+            let h = window.viewport_size().height.as_f32();
+            let y = ev.position.y.as_f32();
+            let top_enter =
+                y <= FOCUS_EDGE_PX || (self.focus_show_top && y <= TITLEBAR_H + TABBAR_H);
+            let bot_enter = y >= h - FOCUS_EDGE_PX || (self.focus_show_bottom && y >= h - FOOTER_H);
+            if top_enter {
+                self.focus_show_top = true;
+                self.focus_leave_top_at = None;
+            } else if self.focus_show_top && !self.left_panel_open && !self.settings_open {
+                let leave_at = self.focus_leave_top_at.get_or_insert_with(Instant::now);
+                if leave_at.elapsed() >= Duration::from_millis(FOCUS_HIDE_DELAY_MS) {
+                    self.focus_show_top = false;
+                    self.focus_leave_top_at = None;
+                }
+            }
+            if bot_enter {
+                self.focus_show_bottom = true;
+                self.focus_leave_bottom_at = None;
+            } else if self.focus_show_bottom && !self.left_panel_open && !self.settings_open {
+                let leave_at = self.focus_leave_bottom_at.get_or_insert_with(Instant::now);
+                if leave_at.elapsed() >= Duration::from_millis(FOCUS_HIDE_DELAY_MS) {
+                    self.focus_show_bottom = false;
+                    self.focus_leave_bottom_at = None;
+                }
+            }
+            cx.notify();
+        }
+
+        // Update drag selection if left button is held and moved > 4px.
+        if let Some((start_pos, Some(start_off))) = self.drag_start {
+            let dx = ev.position.x.as_f32() - start_pos.x.as_f32();
+            let dy = ev.position.y.as_f32() - start_pos.y.as_f32();
+            if (dx * dx + dy * dy).sqrt() > CLICK_DRAG_THRESHOLD_PX {
+                let cur_opt = self.layout_state.lock().ok().and_then(|st| {
+                    st.byte_offset_at(ev.position.x.as_f32(), ev.position.y.as_f32())
+                });
+                if let Some(cur_off) = cur_opt {
+                    let (a, b) = if cur_off < start_off {
+                        (cur_off, start_off)
+                    } else {
+                        (start_off, cur_off)
+                    };
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.selection = Some(a..b);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn seek_to_ratio(&mut self, ratio: f32) {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.text.is_empty() {
+            return;
+        }
+        let approx = (tab.text.len() as f32 * ratio) as usize;
+        let mut target = approx.min(tab.text.len());
+        while target > 0 && !tab.text.is_char_boundary(target) {
+            target -= 1;
+        }
+        if target > 0
+            && let Some(nl) = tab.text[..target].rfind('\n')
+        {
+            target = nl + 1;
+        }
+        tab.selection = None;
+        tab.scroll_pixel_offset = 0.0;
+        tab.history.reset_to_offset(target);
+        self.mark_progress_dirty();
+    }
+
+    fn run_m2_verify(&mut self, window: &Window) {
+        let startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let (col_w, page_h) = self
+            .layout_state
+            .lock()
+            .map(|st| (st.last_col_w, st.last_page_h))
+            .unwrap_or((760.0, 600.0));
+        let rev_before = self
+            .layout_state
+            .lock()
+            .map(|s| s.layout_revisions)
+            .unwrap_or(0);
+        let params = self.current_layout_params(col_w);
+        let color = hex_to_hsla(&self.settings.theme.active_colors().text);
+        let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
+        let fs = px(self.settings.font.size_px);
+
+        let (title, single_end, spread_end, spread_has_right, text_len) =
+            if let Some(tab) = self.active_tab_ref() {
+                let mut m = GpuiMeasurer {
+                    ts: window.text_system(),
+                    font,
+                    font_size: fs,
+                    color,
+                };
+                let s1 = layout_one_page(&tab.text, 0, page_h, &params, &mut m);
+                let sp = layout_spread_page(&tab.text, 0, page_h, &params, &mut m);
+                (
+                    tab.title.clone(),
+                    s1.end_offset,
+                    sp.end_offset(),
+                    sp.right.is_some(),
+                    tab.text.len(),
+                )
+            } else {
+                ("none".into(), 0, 0, false, 0)
+            };
+
+        let report = format!(
+            "=== k-viewer M2 Verification Report ===\n\
+             title: {title}\n\
+             ipc_pipe: {}\n\
+             data_dir: {}\n\
+             utf8_bytes: {text_len}\n\
+             scale_factor: {:.2}\n\
+             startup_to_first_body_ms: {startup_ms:.2}\n\
+             layout_revisions: {rev_before}\n\
+             single_page_1_end: {single_end}\n\
+             spread_page_1_end: {spread_end}\n\
+             spread_has_right: {spread_has_right}\n\
+             recent_files_count: {}\n\
+             recent_folders_count: {}\n",
+            self.ipc_pipe_name,
+            self.data_dir.display(),
+            window.scale_factor(),
+            self.recent_files.len(),
+            self.recent_folders.len(),
+        );
+        print!("{report}");
+        if let Some(path) = &self.verify_report {
+            let _ = std::fs::write(path, &report);
+        }
+    }
+
+    fn nav_btn(
         &self,
-        id: &'static str,
-        label: &'static str,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
         active: bool,
-        colors: &ThemeColors,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let fg = hex_to_hsla(&colors.text);
+        let colors = self.settings.theme.active_colors();
+        let ink = hex_to_hsla(&colors.text);
         let accent = theme_accent(self.settings.theme.preset);
         let bg = if active {
             Hsla { a: 0.16, ..accent }
         } else {
-            Hsla { a: 0.0, ..fg }
+            Hsla { a: 0.0, ..ink }
         };
         div()
             .id(id)
@@ -801,15 +1148,225 @@ impl KViewerApp {
             .py_1()
             .rounded_md()
             .bg(bg)
-            .text_color(if active { accent } else { fg })
+            .text_color(if active { accent } else { ink })
             .text_xs()
             .cursor_pointer()
             .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_click(this, window, cx);
+            .on_click(cx.listener(move |this, _, w, cx| {
+                on_click(this, w, cx);
                 cx.notify();
             }))
-            .child(label)
+            .child(label.into())
+    }
+
+    fn render_start_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.settings.theme.active_colors();
+        let bar_bg = theme_bar_bg(self.settings.theme.preset, &colors);
+        let ink = hex_to_hsla(&colors.text);
+        let heading = hex_to_hsla(&colors.heading);
+        let muted = hex_to_hsla(&colors.muted);
+        let accent = theme_accent(self.settings.theme.preset);
+        let line = Hsla { a: 0.14, ..ink };
+
+        let mut rf_col = div().flex().flex_col().gap_1();
+        if self.recent_files.is_empty() {
+            rf_col = rf_col.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("최근 연 파일이 없습니다."),
+            );
+        } else {
+            for (i, f) in self.recent_files.iter().take(6).enumerate() {
+                let p = PathBuf::from(&f.path);
+                let bid = f.book_id;
+                rf_col = rf_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                        .child(
+                            div()
+                                .id(("srf", i))
+                                .flex_1()
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_or_focus_tab(&p, None);
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().text_color(ink).child(f.title.clone())),
+                        )
+                        .child(self.nav_btn(
+                            ("srfd", i),
+                            "×",
+                            false,
+                            move |this, _, _| this.remove_recent_file(bid),
+                            cx,
+                        )),
+                );
+            }
+        }
+
+        let mut rd_col = div().flex().flex_col().gap_1();
+        if self.recent_folders.is_empty() {
+            rd_col = rd_col.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("최근 연 폴더가 없습니다."),
+            );
+        } else {
+            for (i, d) in self.recent_folders.iter().take(6).enumerate() {
+                let p = PathBuf::from(&d.path);
+                let ps = d.path.clone();
+                rd_col = rd_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                        .child(
+                            div()
+                                .id(("srd", i))
+                                .flex_1()
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_folder(p.clone());
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().text_color(ink).child(d.name.clone())),
+                        )
+                        .child(self.nav_btn(
+                            ("srdd", i),
+                            "×",
+                            false,
+                            move |this, _, _| this.remove_recent_folder(&ps),
+                            cx,
+                        )),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(
+                div()
+                    .w(px(680.0))
+                    .p_8()
+                    .rounded_xl()
+                    .bg(bar_bg)
+                    .border_1()
+                    .border_color(line)
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child("k-viewer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("읽던 문장이 바로 열리는 한국어 소설 뷰어"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("start-open-file")
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(accent)
+                                            .text_color(bar_bg)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_open_file(cx);
+                                            }))
+                                            .child("파일 열기 (Ctrl+O)"),
+                                    )
+                                    .child(self.nav_btn(
+                                        "start-open-folder",
+                                        "폴더 열기",
+                                        false,
+                                        |this, _, cx| this.prompt_open_folder(cx),
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_6()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .pb_1()
+                                            .border_b_1()
+                                            .border_color(line)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(heading)
+                                            .child("최근 파일"),
+                                    )
+                                    .child(rf_col),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .pb_1()
+                                            .border_b_1()
+                                            .border_color(line)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(heading)
+                                            .child("최근 폴더"),
+                                    )
+                                    .child(rd_col),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -820,11 +1377,18 @@ impl Render for KViewerApp {
         }
         self.stage_width = window.viewport_size().width.as_f32().max(1.0);
 
-        if self.bench_mode && !self.bench_done {
+        // Flush debounced progress saves (500ms after last navigation).
+        if let Some(at) = self.dirty_progress_at
+            && at.elapsed() >= Duration::from_millis(500)
+        {
+            self.save_active_progress_now();
+        }
+
+        if self.verify_mode && !self.verify_done {
             self.frame_count += 1;
             if self.frame_count >= 2 {
-                self.bench_done = true;
-                self.run_m1_bench(window);
+                self.verify_done = true;
+                self.run_m2_verify(window);
                 window.defer(cx, |_, cx| cx.quit());
             } else {
                 window.request_animation_frame();
@@ -838,92 +1402,271 @@ impl Render for KViewerApp {
         let heading = hex_to_hsla(&colors.heading);
         let muted = hex_to_hsla(&colors.muted);
         let accent = theme_accent(self.settings.theme.preset);
-        let line_color = Hsla { a: 0.14, ..ink };
-        let scale_factor = window.scale_factor();
+        let line = Hsla { a: 0.14, ..ink };
+        let selection_bg = Hsla { a: 0.28, ..accent };
 
-        let has_doc = self.doc.is_some();
-        let title_str = self
-            .doc
-            .as_ref()
-            .map(|d| d.title.clone())
+        let is_focus = self.settings.view.chrome == ChromeMode::Focus;
+        let show_top = !is_focus || self.focus_show_top || self.focus_tools_pinned;
+        let show_bottom = !is_focus || self.focus_show_bottom || self.focus_tools_pinned;
+        let show_tabs = self.tabs.len() >= 2;
+        let active_title = self
+            .active_tab_ref()
+            .map(|t| t.title.clone())
             .unwrap_or_else(|| "k-viewer".to_string());
-        let current_enc = self.doc.as_ref().map(|d| d.encoding);
-        let is_empty_doc = self.doc.as_ref().is_some_and(|d| d.text.is_empty());
+        let active_enc = self.active_tab_ref().map(|t| t.encoding);
+        let has_tab = self.active_tab_ref().is_some();
+        let mode = self.settings.view.mode;
 
-        let (end_offset, reached_eof) = self
-            .cache
+        let (end_offset, reached_eof, used_spread) = self
+            .layout_state
             .lock()
-            .map(|g| (g.last_page_end, g.last_reached_eof))
-            .unwrap_or((0, true));
-        let total_bytes = self.doc.as_ref().map(|d| d.text.len()).unwrap_or(0);
+            .map(|st| (st.last_end_offset, st.last_reached_eof, st.last_used_spread))
+            .unwrap_or((0, true, false));
+        let total_bytes = self.active_tab_ref().map(|t| t.text.len()).unwrap_or(0);
         let progress = PageHistory::progress_percent(total_bytes, end_offset, reached_eof);
-        let page_num = self.history.current_page_number();
+        let page_num = self
+            .active_tab_ref()
+            .map(|t| t.history.current_page_number())
+            .unwrap_or(1);
 
-        let is_batang = self.settings.font.family == "바탕";
-        let is_malgun = self.settings.font.family == "맑은 고딕";
-        let is_justify = self.settings.view.alignment == TextAlignment::Justify;
-        let is_paper = self.settings.theme.preset == ThemePreset::Paper;
-        let is_light = self.settings.theme.preset == ThemePreset::Light;
-        let is_dark = self.settings.theme.preset == ThemePreset::Dark;
+        let titlebar = div()
+            .h(px(TITLEBAR_H))
+            .w_full()
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .mr_2()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent)
+                            .child("k-viewer"),
+                    )
+                    .child(self.nav_btn(
+                        "tb-open",
+                        "열기",
+                        false,
+                        |t, _, cx| t.prompt_open_file(cx),
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-folder",
+                        "폴더",
+                        self.left_panel_open && self.left_tab == LeftPanelTab::Folder,
+                        |t, _, _| {
+                            if t.left_panel_open && t.left_tab == LeftPanelTab::Folder {
+                                t.left_panel_open = false;
+                            } else {
+                                t.left_tab = LeftPanelTab::Folder;
+                                t.left_panel_open = true;
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-recent",
+                        "최근",
+                        self.left_panel_open && self.left_tab == LeftPanelTab::Recent,
+                        |t, _, _| {
+                            t.refresh_recent_lists();
+                            if t.left_panel_open && t.left_tab == LeftPanelTab::Recent {
+                                t.left_panel_open = false;
+                            } else {
+                                t.left_tab = LeftPanelTab::Recent;
+                                t.left_panel_open = true;
+                            }
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(div().text_sm().text_color(heading).child(active_title)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .gap_1()
+                    .child(self.nav_btn(
+                        "tb-m1",
+                        "한 쪽",
+                        mode == ViewMode::Single,
+                        |t, _, _| t.set_view_mode(ViewMode::Single),
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-m2",
+                        "두 쪽",
+                        mode == ViewMode::Spread,
+                        |t, _, _| t.set_view_mode(ViewMode::Spread),
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-m3",
+                        "스크롤",
+                        mode == ViewMode::Scroll,
+                        |t, _, _| t.set_view_mode(ViewMode::Scroll),
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-settings",
+                        "설정",
+                        self.settings_open,
+                        |t, w, _| {
+                            if t.settings_open {
+                                t.close_settings(true, w);
+                            } else {
+                                t.open_settings();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.nav_btn(
+                        "tb-focus",
+                        "집중",
+                        is_focus,
+                        |t, _, _| t.toggle_focus_mode(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("csd-min")
+                            .w(px(40.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .window_control_area(WindowControlArea::Min)
+                            .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                            .on_click(|_, w, _| w.minimize_window())
+                            .child("—"),
+                    )
+                    .child(
+                        div()
+                            .id("csd-max")
+                            .w(px(40.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .window_control_area(WindowControlArea::Max)
+                            .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                            .on_click(|_, w, _| w.zoom_window())
+                            .child("□"),
+                    )
+                    .child(
+                        div()
+                            .id("csd-close")
+                            .w(px(40.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .window_control_area(WindowControlArea::Close)
+                            .hover(|s| {
+                                s.bg(hex_to_hsla("#C42B1C"))
+                                    .text_color(hex_to_hsla("#FFFFFF"))
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.save_active_progress_now();
+                                this.save_window_state_now(w);
+                                cx.quit();
+                            }))
+                            .child("×"),
+                    ),
+            );
 
-        let body_area = match &self.doc {
-            None => div()
-                .flex_1()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_8()
-                .child(
-                    div()
-                        .w(px(460.0))
-                        .p_8()
-                        .rounded_xl()
-                        .bg(bar_bg)
-                        .border_1()
-                        .border_color(line_color)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_4()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(accent)
-                                .child("k-viewer"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(muted)
-                                .child("읽던 문장이 바로 열리는 한국어 소설 뷰어"),
-                        )
-                        .child(
-                            div()
-                                .id("start-open-btn")
-                                .px_5()
-                                .py_2()
-                                .rounded_md()
-                                .bg(accent)
-                                .text_color(bar_bg)
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.prompt_open_file(cx);
-                                }))
-                                .child("TXT 파일 열기 (Ctrl+O)"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("또는 탐색기에서 TXT 파일을 이 창에 끌어다 놓으세요."),
-                        ),
-                )
-                .into_any_element(),
-            Some(doc) if is_empty_doc => div()
+        let mut tabbar = div()
+            .h(px(TABBAR_H))
+            .w_full()
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(line)
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1();
+        for (idx, t) in self.tabs.iter().enumerate() {
+            let is_active = idx == self.active_tab;
+            tabbar = tabbar.child(
+                div()
+                    .id(("tab", idx))
+                    .max_w(px(220.0))
+                    .px_3()
+                    .py_1()
+                    .rounded_t_md()
+                    .bg(if is_active { bg } else { bar_bg })
+                    .border_1()
+                    .border_color(if is_active {
+                        line
+                    } else {
+                        Hsla { a: 0.0, ..line }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_tab(idx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_tab(idx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_active { ink } else { muted })
+                            .child(t.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("tab-x", idx))
+                            .text_xs()
+                            .text_color(muted)
+                            .hover(|s| s.text_color(ink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(idx);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        tabbar = tabbar.child(self.nav_btn(
+            "tab-add",
+            "+",
+            false,
+            |t, _, cx| t.prompt_open_file(cx),
+            cx,
+        ));
+
+        let body_el = match self.active_tab_ref() {
+            None => self.render_start_screen(cx).into_any_element(),
+            Some(tab) if tab.text.is_empty() => div()
                 .flex_1()
                 .w_full()
                 .flex()
@@ -931,23 +1674,32 @@ impl Render for KViewerApp {
                 .justify_center()
                 .text_sm()
                 .text_color(muted)
-                .child(format!("'{}' — 빈 파일입니다.", doc.title))
+                .child(format!("'{}' — 빈 파일입니다.", tab.title))
                 .into_any_element(),
-            Some(doc) => {
-                let canvas = PageCanvas {
-                    doc_id: self.doc_id,
-                    text: Arc::clone(&doc.text),
-                    start_offset: self.history.current_start(),
+            Some(tab) => {
+                let canvas = ReadingCanvas {
+                    doc_id: tab.doc_id,
+                    text: Arc::clone(&tab.text),
+                    start_offset: tab.history.current_start(),
+                    scroll_pixel_offset: tab.scroll_pixel_offset,
+                    view_mode: mode,
                     font_family: self.resolved_font.clone(),
                     font_weight: self.settings.font.weight,
                     font_size_px: self.settings.font.size_px,
                     line_height_mult: self.settings.font.line_height,
                     letter_px: self.settings.font.letter_px,
                     paragraph_em: self.settings.font.paragraph_em,
+                    indent_em: self.settings.font.indent_em,
                     max_column_px: self.settings.view.max_column_px,
+                    gap_px: self.settings.view.gap_px,
+                    margin_px: self.settings.view.margin_px,
                     alignment: self.settings.view.alignment,
+                    wrap: self.settings.font.wrap,
                     text_color: ink,
-                    cache: Arc::clone(&self.cache),
+                    selection_bg,
+                    divider_color: line,
+                    selection: tab.selection.clone(),
+                    state: Arc::clone(&self.layout_state),
                 };
                 div()
                     .id("reading-stage")
@@ -956,25 +1708,51 @@ impl Render for KViewerApp {
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                            this.mouse_down_pos = Some(ev.position);
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if this.left_panel_open || this.settings_open {
+                                return;
+                            }
+                            let start_off = this.layout_state.lock().ok().and_then(|st| {
+                                st.byte_offset_at(ev.position.x.as_f32(), ev.position.y.as_f32())
+                            });
+                            this.drag_start = Some((ev.position, start_off));
+                            cx.notify();
                         }),
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                            if let Some(down) = this.mouse_down_pos.take() {
-                                let dx = ev.position.x.as_f32() - down.x.as_f32();
-                                let dy = ev.position.y.as_f32() - down.y.as_f32();
-                                if (dx * dx + dy * dy).sqrt() <= CLICK_DRAG_THRESHOLD_PX {
-                                    if ev.position.x.as_f32() < this.stage_width * 0.5 {
-                                        this.prev_page();
-                                    } else {
-                                        this.next_page();
-                                    }
-                                    cx.notify();
+                        cx.listener(|this, ev: &MouseUpEvent, w, cx| {
+                            if this.left_panel_open || this.settings_open {
+                                if this.settings_open {
+                                    this.close_settings(true, w);
                                 }
+                                this.left_panel_open = false;
+                                this.drag_start = None;
+                                cx.notify();
+                                return;
                             }
+                            let Some((start_pos, _)) = this.drag_start.take() else {
+                                return;
+                            };
+                            let dx = ev.position.x.as_f32() - start_pos.x.as_f32();
+                            let dy = ev.position.y.as_f32() - start_pos.y.as_f32();
+                            if (dx * dx + dy * dy).sqrt() > CLICK_DRAG_THRESHOLD_PX {
+                                return; // Drag selection completed
+                            }
+                            if let Some(tab) = this.active_tab_mut()
+                                && tab.selection.is_some()
+                            {
+                                tab.selection = None;
+                                cx.notify();
+                                return;
+                            }
+                            let zone = if ev.position.x.as_f32() < this.stage_width * 0.5 {
+                                this.settings.mouse.left_zone
+                            } else {
+                                this.settings.mouse.right_zone
+                            };
+                            this.run_zone_action(zone);
+                            cx.notify();
                         }),
                     )
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -985,253 +1763,143 @@ impl Render for KViewerApp {
             }
         };
 
+        let page_label = if !has_tab {
+            "열린 문서 없음".to_string()
+        } else if mode == ViewMode::Scroll {
+            "연속".to_string()
+        } else if used_spread {
+            format!(
+                "{}–{}쪽{}",
+                page_num,
+                page_num + 1,
+                if reached_eof { " (끝)" } else { "" }
+            )
+        } else {
+            format!("{page_num}쪽{}", if reached_eof { " (끝)" } else { "" })
+        };
+
+        let seek_w = (self.stage_width * 0.34).clamp(160.0, 480.0);
+        self.seekbar_width = seek_w;
+        self.seekbar_left = 180.0;
+        let fill_w = (seek_w * (progress as f32 / 100.0)).clamp(0.0, seek_w);
+
+        let footer =
+            div()
+                .h(px(FOOTER_H))
+                .w_full()
+                .bg(bar_bg)
+                .border_t_1()
+                .border_color(line)
+                .px_4()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.nav_btn("ft-prev", "◀", false, |t, _, _| t.prev_screen(), cx))
+                        .child(
+                            div()
+                                .id("seek-track")
+                                .w(px(seek_w))
+                                .h(px(14.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, w, cx| {
+                                        let win_w = w.viewport_size().width.as_f32();
+                                        let track_w = (win_w * 0.34).clamp(160.0, 480.0);
+                                        let track_left = (ev.position.x.as_f32() - 56.0).max(0.0);
+                                        let ratio = (track_left / track_w).clamp(0.0, 1.0);
+                                        this.seek_to_ratio(ratio);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div().w_full().h(px(4.0)).rounded_full().bg(line).child(
+                                        div().w(px(fill_w)).h_full().rounded_full().bg(accent),
+                                    ),
+                                ),
+                        )
+                        .child(self.nav_btn("ft-next", "▶", false, |t, _, _| t.next_screen(), cx))
+                        .child(page_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(format!("{progress:.1}%")),
+                        )
+                        .when_some(active_enc, |row, enc| {
+                            let next_enc = match enc {
+                                TextEncoding::Utf8 | TextEncoding::Utf8Bom => TextEncoding::Cp949,
+                                TextEncoding::Cp949 => TextEncoding::Utf16Le,
+                                TextEncoding::Utf16Le => TextEncoding::Utf16Be,
+                                TextEncoding::Utf16Be => TextEncoding::Utf8,
+                            };
+                            row.child(self.nav_btn(
+                                "ft-enc",
+                                enc.short_label(),
+                                false,
+                                move |t, _, _| t.reload_encoding(next_enc),
+                                cx,
+                            ))
+                        })
+                        .child(self.nav_btn(
+                            "ft-full",
+                            "전체 화면",
+                            window.is_fullscreen(),
+                            |_, w, _| w.toggle_fullscreen(),
+                            cx,
+                        )),
+                );
+
         let mut root = div()
             .id("k-viewer-root")
+            .relative()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                this.handle_key_down(ev, window, cx);
-            }))
+            .on_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, w, cx| this.handle_key_down(ev, w, cx)),
+            )
+            .on_mouse_move(
+                cx.listener(|this, ev: &MouseMoveEvent, w, cx| this.handle_mouse_move(ev, w, cx)),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if let Some(first) = paths.0.first() {
-                    this.open_path(first, None);
-                    cx.notify();
+                for p in &paths.0 {
+                    this.open_or_focus_tab(p, None);
                 }
+                cx.notify();
             }))
             .flex()
             .flex_col()
             .size_full()
             .bg(bg)
-            .text_color(ink)
-            // Custom Titlebar (CSD)
-            .child(
-                div()
-                    .h(px(44.0))
-                    .w_full()
-                    .bg(bar_bg)
-                    .border_b_1()
-                    .border_color(line_color)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pl_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent)
-                                    .child("k-viewer"),
-                            )
-                            .child(self.tool_btn(
-                                "open-btn",
-                                "열기",
-                                false,
-                                &colors,
-                                |this, _, cx| this.prompt_open_file(cx),
-                                cx,
-                            ))
-                            .when_some(current_enc, |row, enc| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(self.tool_btn(
-                                            "enc-utf8",
-                                            "UTF-8",
-                                            matches!(
-                                                enc,
-                                                TextEncoding::Utf8 | TextEncoding::Utf8Bom
-                                            ),
-                                            &colors,
-                                            |this, _, _| {
-                                                this.reload_with_encoding(TextEncoding::Utf8)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(self.tool_btn(
-                                            "enc-cp949",
-                                            "CP949",
-                                            enc == TextEncoding::Cp949,
-                                            &colors,
-                                            |this, _, _| {
-                                                this.reload_with_encoding(TextEncoding::Cp949)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(self.tool_btn(
-                                            "enc-u16le",
-                                            "UTF-16LE",
-                                            enc == TextEncoding::Utf16Le,
-                                            &colors,
-                                            |this, _, _| {
-                                                this.reload_with_encoding(TextEncoding::Utf16Le)
-                                            },
-                                            cx,
-                                        ))
-                                        .child(self.tool_btn(
-                                            "enc-u16be",
-                                            "UTF-16BE",
-                                            enc == TextEncoding::Utf16Be,
-                                            &colors,
-                                            |this, _, _| {
-                                                this.reload_with_encoding(TextEncoding::Utf16Be)
-                                            },
-                                            cx,
-                                        )),
-                                )
-                            }),
-                    )
-                    // Drag region
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(div().text_sm().text_color(heading).child(title_str)),
-                    )
-                    // Quick reading controls + CSD buttons
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .gap_1()
-                            .child(self.tool_btn(
-                                "font-batang",
-                                "바탕",
-                                is_batang,
-                                &colors,
-                                |this, window, _| {
-                                    this.settings.font.family = "바탕".into();
-                                    this.ensure_font_resolved(window);
-                                },
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "font-malgun",
-                                "맑은 고딕",
-                                is_malgun,
-                                &colors,
-                                |this, window, _| {
-                                    this.settings.font.family = "맑은 고딕".into();
-                                    this.ensure_font_resolved(window);
-                                },
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "sz-dec",
-                                "−",
-                                false,
-                                &colors,
-                                |this, _, _| this.adjust_font_size(-1.0),
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{:.0}", self.settings.font.size_px)),
-                            )
-                            .child(self.tool_btn(
-                                "sz-inc",
-                                "+",
-                                false,
-                                &colors,
-                                |this, _, _| this.adjust_font_size(1.0),
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "align-left",
-                                "왼쪽",
-                                !is_justify,
-                                &colors,
-                                |this, _, _| this.settings.view.alignment = TextAlignment::Left,
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "align-justify",
-                                "양쪽",
-                                is_justify,
-                                &colors,
-                                |this, _, _| this.settings.view.alignment = TextAlignment::Justify,
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "theme-paper",
-                                "종이",
-                                is_paper,
-                                &colors,
-                                |this, _, _| this.settings.theme.preset = ThemePreset::Paper,
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "theme-light",
-                                "밝게",
-                                is_light,
-                                &colors,
-                                |this, _, _| this.settings.theme.preset = ThemePreset::Light,
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "theme-dark",
-                                "어둡게",
-                                is_dark,
-                                &colors,
-                                |this, _, _| this.settings.theme.preset = ThemePreset::Dark,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("csd-min")
-                                    .w(px(40.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .window_control_area(WindowControlArea::Min)
-                                    .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
-                                    .on_click(|_, window, _| window.minimize_window())
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
-                                    .id("csd-max")
-                                    .w(px(40.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .window_control_area(WindowControlArea::Max)
-                                    .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
-                                    .on_click(|_, window, _| window.zoom_window())
-                                    .child("□"),
-                            )
-                            .child(
-                                div()
-                                    .id("csd-close")
-                                    .w(px(40.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .window_control_area(WindowControlArea::Close)
-                                    .hover(|s| {
-                                        s.bg(hex_to_hsla("#C42B1C"))
-                                            .text_color(hex_to_hsla("#FFFFFF"))
-                                    })
-                                    .on_click(|_, _, cx| cx.quit())
-                                    .child("×"),
-                            ),
-                    ),
-            );
+            .text_color(ink);
+
+        let mut top_slot = Some(titlebar);
+        let mut tab_slot = if show_tabs { Some(tabbar) } else { None };
+        let mut foot_slot = Some(footer);
+
+        if !is_focus {
+            if let Some(tb) = top_slot.take() {
+                root = root.child(tb);
+            }
+            if let Some(tabs_el) = tab_slot.take() {
+                root = root.child(tabs_el);
+            }
+        }
 
         if let Some(err) = self.error_banner.clone() {
             root = root.child(
@@ -1246,25 +1914,20 @@ impl Render for KViewerApp {
                     .justify_between()
                     .text_xs()
                     .child(err)
-                    .child(
-                        div()
-                            .id("err-dismiss")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.error_banner = None;
-                                cx.notify();
-                            }))
-                            .child("닫기"),
-                    ),
+                    .child(self.nav_btn(
+                        "err-x",
+                        "닫기",
+                        false,
+                        |t, _, _| t.error_banner = None,
+                        cx,
+                    )),
             );
-        }
-
-        if self.encoding_warning {
+        } else if let Some(msg) = self.status_banner.clone() {
             root = root.child(
                 div()
                     .w_full()
                     .px_4()
-                    .py_2()
+                    .py_1()
                     .bg(bar_bg)
                     .border_b_1()
                     .border_color(accent)
@@ -1273,86 +1936,51 @@ impl Render for KViewerApp {
                     .justify_between()
                     .text_xs()
                     .text_color(heading)
-                    .child("인코딩 자동 판별이 확실하지 않거나 대체 문자가 있습니다. 상단 인코딩 버튼으로 변경해 보세요.")
-                    .child(
-                        div()
-                            .id("enc-warn-dismiss")
-                            .cursor_pointer()
-                            .text_color(accent)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.encoding_warning = false;
-                                cx.notify();
-                            }))
-                            .child("닫기"),
-                    ),
+                    .child(msg)
+                    .child(self.nav_btn(
+                        "st-x",
+                        "닫기",
+                        false,
+                        |t, _, _| t.status_banner = None,
+                        cx,
+                    )),
             );
         }
 
-        root.child(body_area)
-            // Bottom Status Bar
-            .child(
-                div()
-                    .h(px(40.0))
-                    .w_full()
-                    .bg(bar_bg)
-                    .border_t_1()
-                    .border_color(line_color)
-                    .px_4()
+        root = root.child(body_el);
+
+        if !is_focus {
+            if let Some(ft) = foot_slot.take() {
+                root = root.child(ft);
+            }
+        } else {
+            if show_top && let Some(tb) = top_slot.take() {
+                let mut overlay_top = div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.tool_btn(
-                                "prev-btn",
-                                "◀ 이전",
-                                false,
-                                &colors,
-                                |this, _, _| this.prev_page(),
-                                cx,
-                            ))
-                            .child(self.tool_btn(
-                                "next-btn",
-                                "다음 ▶",
-                                false,
-                                &colors,
-                                |this, _, _| this.next_page(),
-                                cx,
-                            ))
-                            .child(if has_doc {
-                                if reached_eof && !is_empty_doc {
-                                    format!("{page_num}쪽 (끝)")
-                                } else {
-                                    format!("{page_num}쪽")
-                                }
-                            } else {
-                                "열린 문서 없음".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(accent)
-                                    .child(format!("{progress:.1}%")),
-                            )
-                            .child(
-                                current_enc
-                                    .map(|e| e.label().to_string())
-                                    .unwrap_or_else(|| "-".to_string()),
-                            )
-                            .child(format!("배율 {:.0}%", scale_factor * 100.0)),
-                    ),
-            )
+                    .flex_col()
+                    .child(tb);
+                if let Some(tabs_el) = tab_slot.take() {
+                    overlay_top = overlay_top.child(tabs_el);
+                }
+                root = root.child(overlay_top);
+            }
+            if show_bottom && let Some(ft) = foot_slot.take() {
+                root = root.child(div().absolute().bottom_0().left_0().right_0().child(ft));
+            }
+        }
+
+        if self.left_panel_open {
+            root = root.child(panels::render_left_panel(self, cx));
+        }
+        if self.settings_open {
+            root = root.child(panels::render_settings_panel(self, cx));
+        }
+
+        root
     }
 }
 
@@ -1371,8 +1999,25 @@ fn main() {
     let start_instant = Instant::now();
     let cli = parse_args();
 
+    // Single-instance check (D11 / T21): secondary process forwards path to primary and exits 0.
+    let Some((guard, ipc_rx)) = ipc::acquire_or_forward(&cli.instance_name, cli.file_path.as_ref())
+    else {
+        return;
+    };
+    let pipe_name = guard.pipe_name.clone();
+
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1080.0), px(820.0)), cx);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let state_path =
+            resolve_data_dir(exe_dir.as_deref(), local_app_data.as_deref()).join("state.json");
+        let saved_state = load_window_state(&state_path);
+        let win_w = saved_state.width.clamp(640.0, 3840.0);
+        let win_h = saved_state.height.clamp(480.0, 2160.0);
+
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -1383,13 +2028,60 @@ fn main() {
             ..Default::default()
         };
         let initial_path = cli.file_path.clone();
-        let bench = cli.bench;
-        let report = cli.report_path.clone();
+        let verify_mode = cli.m2_verify;
+        let report_path = cli.report_path.clone();
+        let pipe_name = pipe_name.clone();
+
+        let mut guard_slot = Some(guard);
         cx.open_window(options, move |window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            let view: Entity<KViewerApp> =
-                cx.new(|_| KViewerApp::new(focus, initial_path, bench, report, start_instant));
+            let taken_guard = guard_slot.take();
+            let view: Entity<KViewerApp> = cx.new(|_| {
+                KViewerApp::new(
+                    focus,
+                    initial_path,
+                    pipe_name,
+                    taken_guard,
+                    verify_mode,
+                    report_path,
+                    start_instant,
+                )
+            });
+
+            // Save progress and window state cleanly on close.
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |w, cx| {
+                view_for_close.update(cx, |app, _| {
+                    app.save_active_progress_now();
+                    app.save_window_state_now(w);
+                });
+                true
+            });
+
+            // Poll incoming IPC paths from secondary instances every 120ms.
+            let view_for_ipc = view.clone();
+            let win_handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    while let Ok(path) = ipc_rx.try_recv() {
+                        let _ = cx.update_window(win_handle, |_, w, cx| {
+                            w.activate_window();
+                            view_for_ipc.update(cx, |app, cx| {
+                                if !path.as_os_str().is_empty() {
+                                    app.open_or_focus_tab(&path, None);
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+
             view
         })
         .detach();
