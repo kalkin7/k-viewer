@@ -86,7 +86,7 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                             .p_2()
                             .text_xs()
                             .text_color(muted)
-                            .child("표시할 TXT 파일이나 하위 폴더가 없습니다."),
+                            .child("표시할 TXT·EPUB 파일이나 하위 폴더가 없습니다."),
                     );
                 } else {
                     for (idx, entry) in app.folder_entries.iter().enumerate() {
@@ -256,10 +256,93 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
             }
             col
         }
-        LeftPanelTab::Toc => div()
-            .text_xs()
-            .text_color(muted)
-            .child("TXT 회차 자동 인식과 EPUB 목차는 후속 단계(M3/M5)에서 연결됩니다."),
+        LeftPanelTab::Toc => {
+            let mut col = div().flex().flex_col().gap_1();
+            if let Some(tab) = app.active_tab_ref() {
+                if !tab.nav_history.is_empty() {
+                    col = col.child(small_btn(
+                        "toc-back",
+                        format!("← 이전 위치로 돌아가기 ({})", tab.nav_history.len()),
+                        true,
+                        ink,
+                        accent,
+                        |this, _, _| {
+                            this.go_back();
+                        },
+                        cx,
+                    ));
+                }
+                if let crate::BookContent::Epub {
+                    book,
+                    current_spine,
+                } = &tab.content
+                {
+                    let cur_path = book
+                        .sections
+                        .get(*current_spine)
+                        .map(|s| s.internal_path.as_str())
+                        .unwrap_or("");
+                    if book.toc.is_empty() {
+                        col = col.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("표시할 목차가 없습니다."),
+                        );
+                    } else {
+                        for (idx, item) in book.toc.iter().enumerate() {
+                            let is_cur = item.target_path == cur_path;
+                            let target_path = item.target_path.clone();
+                            let frag = item.fragment.clone();
+                            let indent = (item.level.min(4) as f32) * 14.0;
+                            col = col.child(
+                                div()
+                                    .id(("toc-item", idx))
+                                    .pl(px(8.0 + indent))
+                                    .pr_2()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        Hsla { a: 0.14, ..accent }
+                                    } else {
+                                        Hsla { a: 0.0, ..ink }
+                                    })
+                                    .text_xs()
+                                    .text_color(if is_cur { accent } else { ink })
+                                    .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_epub_target(
+                                            &target_path,
+                                            frag.as_deref(),
+                                            false,
+                                        );
+                                        this.left_panel_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(item.title.clone()),
+                            );
+                        }
+                    }
+                } else {
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("TXT 회차 자동 인식은 후속 단계(M5)에서 연결됩니다."),
+                    );
+                }
+            } else {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("열린 문서가 없습니다."),
+                );
+            }
+            col
+        }
     };
 
     div()

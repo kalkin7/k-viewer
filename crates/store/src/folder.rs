@@ -35,7 +35,7 @@ pub fn list_folder_entries(dir: &Path) -> Vec<FolderEntry> {
         } else if path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("epub"))
         {
             files.push(FolderEntry {
                 name,
@@ -57,18 +57,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_txt_naturally_sorted_and_non_recursive() {
+    fn lists_txt_and_epub_naturally_sorted_and_non_recursive() {
         let dir = std::env::temp_dir().join(format!("k-viewer-folder-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).expect("mkdir");
         fs::write(dir.join("10화.txt"), b"10").expect("w");
         fs::write(dir.join("2화.txt"), b"2").expect("w");
+        fs::write(dir.join("3권.epub"), b"e").expect("w");
         fs::write(dir.join("ignore.log"), b"x").expect("w");
         fs::write(dir.join("sub").join("deep.txt"), b"d").expect("w");
 
         let entries = list_folder_entries(&dir);
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["sub", "2화.txt", "10화.txt"]);
+        assert_eq!(names, vec!["sub", "2화.txt", "3권.epub", "10화.txt"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

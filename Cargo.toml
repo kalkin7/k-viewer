@@ -32,7 +32,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
 ] }
 unicode-segmentation = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+flate2 = "1.1"
+crc32fast = "1.5"
+roxmltree = "0.21"
+percent-encoding = "2.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 reader-core = { path = "crates/reader-core" }
 formats = { path = "crates/formats" }
 layout = { path = "crates/layout" }

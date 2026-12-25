@@ -1,14 +1,16 @@
-//! k-viewer M2: Single-instance tabbed Korean novel reader with Single/Spread/Scroll layout,
-//! Overlay panels, JSON settings, SQLite history, drag-selection copy, focus mode, and seek bar.
+//! k-viewer M3: Single-instance tabbed Korean novel reader supporting TXT & DRM-free EPUB 2/3,
+//! Single/Spread/Scroll layout, Overlay panels, JSON settings, SQLite history, drag-copy,
+//! footnote round-trips, illustrations (32 MiB BGRA cache), focus mode, and seek bar.
 
 mod assets;
 mod canvas;
+mod image_cache;
 mod ipc;
 mod panels;
 
 use assets::{IconName, SimpleTooltip, render_icon};
-use canvas::{GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
-use formats::{TextEncoding, TxtDocument, load_txt};
+use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
+use formats::{EpubBook, TextEncoding, load_epub, load_txt};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -16,13 +18,15 @@ use gpui::{
     ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
     Window, WindowBounds, WindowControlArea, WindowOptions, div, px, size,
 };
+use image_cache::{DEFAULT_IMAGE_CACHE_BYTES, ImageLruCache};
 use layout::{
-    LayoutParams, PageHistory, extract_selected_text, find_last_page_start, layout_one_page,
-    layout_spread_page,
+    LayoutParams, PageHistory, extract_selected_text, find_last_page_start,
+    find_last_rich_page_start, layout_one_page, layout_rich_page, layout_spread_page,
 };
 use reader_core::{
-    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, SectionId, Settings, SettingsSlot,
-    ThemeColors, ThemePreset, ViewMode, WindowState, parse_hex_color, resolve_anchor_in_text,
+    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, NavHistory, RichSection, SectionId,
+    Settings, SettingsSlot, ThemeColors, ThemePreset, ViewMode, WindowState, parse_hex_color,
+    resolve_anchor_in_text,
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -184,19 +188,134 @@ pub enum SettingsTab {
     Controls,
 }
 
+pub enum BookContent {
+    Txt {
+        encoding: TextEncoding,
+        text: Arc<str>,
+        encoding_warning: bool,
+    },
+    Epub {
+        book: Arc<EpubBook>,
+        current_spine: usize,
+    },
+}
+
 pub struct BookTab {
     pub doc_id: u64,
     pub path: PathBuf,
     pub title: String,
-    pub encoding: TextEncoding,
-    pub text: Arc<str>,
+    pub content: BookContent,
     pub raw_len: u64,
     pub book_id: Option<i64>,
     pub history: PageHistory,
+    pub nav_history: NavHistory,
     pub scroll_pixel_offset: f32,
     pub selection: Option<Range<usize>>,
-    pub encoding_warning: bool,
     pub session_key: String,
+}
+
+impl BookTab {
+    pub fn current_section_index(&self) -> usize {
+        match &self.content {
+            BookContent::Txt { .. } => 0,
+            BookContent::Epub { current_spine, .. } => *current_spine,
+        }
+    }
+
+    pub fn current_section_id(&self) -> SectionId {
+        match &self.content {
+            BookContent::Txt { .. } => SectionId::txt_main(),
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => book
+                .sections
+                .get(*current_spine)
+                .map(|s| s.id.clone())
+                .unwrap_or_else(SectionId::txt_main),
+        }
+    }
+
+    pub fn current_text(&self) -> &str {
+        match &self.content {
+            BookContent::Txt { text, .. } => text,
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => book
+                .sections
+                .get(*current_spine)
+                .map(|s| s.text.as_str())
+                .unwrap_or(""),
+        }
+    }
+
+    pub fn current_rich_section(&self) -> Option<&RichSection> {
+        match &self.content {
+            BookContent::Txt { .. } => None,
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => book.sections.get(*current_spine),
+        }
+    }
+
+    pub fn current_chapter_title(&self) -> Option<&str> {
+        match &self.content {
+            BookContent::Txt { .. } => None,
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => book.sections.get(*current_spine).map(|s| s.title.as_str()),
+        }
+    }
+
+    pub fn txt_encoding(&self) -> Option<TextEncoding> {
+        match &self.content {
+            BookContent::Txt { encoding, .. } => Some(*encoding),
+            BookContent::Epub { .. } => None,
+        }
+    }
+
+    pub fn encoding_label_for_db(&self) -> String {
+        match &self.content {
+            BookContent::Txt { encoding, .. } => encoding.label().to_string(),
+            BookContent::Epub { .. } => "EPUB".to_string(),
+        }
+    }
+
+    pub fn overall_progress_bytes(&self, section_end_offset: usize) -> (usize, usize) {
+        match &self.content {
+            BookContent::Txt { text, .. } => (section_end_offset, text.len()),
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => {
+                let total = book.total_linear_bytes.max(1);
+                let before = book.bytes_before_spine(*current_spine);
+                let cur_is_linear = book.sections.get(*current_spine).is_some_and(|s| s.linear);
+                let cur_pos = if cur_is_linear {
+                    before + section_end_offset
+                } else {
+                    before
+                };
+                (cur_pos.min(total), total)
+            }
+        }
+    }
+
+    pub fn is_at_book_eof(&self, section_reached_eof: bool) -> bool {
+        if !section_reached_eof {
+            return false;
+        }
+        match &self.content {
+            BookContent::Txt { .. } => true,
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => book.next_linear_spine(*current_spine).is_none(),
+        }
+    }
 }
 
 pub struct KViewerApp {
@@ -229,6 +348,7 @@ pub struct KViewerApp {
     pub status_banner: Option<String>,
     pub error_banner: Option<String>,
     pub layout_state: Arc<Mutex<SharedLayoutState>>,
+    pub image_cache: Arc<Mutex<ImageLruCache>>,
     drag_start: Option<(Point<Pixels>, Option<usize>)>,
     focus_show_top: bool,
     focus_show_bottom: bool,
@@ -339,6 +459,7 @@ impl KViewerApp {
             status_banner,
             error_banner: None,
             layout_state: Arc::new(Mutex::new(SharedLayoutState::new())),
+            image_cache: Arc::new(Mutex::new(ImageLruCache::new(DEFAULT_IMAGE_CACHE_BYTES))),
             drag_start: None,
             focus_show_top: false,
             focus_show_bottom: false,
@@ -426,14 +547,81 @@ impl KViewerApp {
             return;
         }
 
-        let doc: TxtDocument = match load_txt(path, override_enc) {
+        let is_epub = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+
+        let file_name_fallback = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        if is_epub {
+            let book = match load_epub(&canonical) {
+                Ok(b) => Arc::new(b),
+                Err(err) => {
+                    self.error_banner = Some(format!("'{file_name_fallback}' 열기 실패: {err}"));
+                    return;
+                }
+            };
+            self.save_active_progress_now();
+            let raw_len = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+            let (size, mtime) = file_meta(&canonical).unwrap_or((raw_len as i64, 0));
+            let path_str = canonical.to_string_lossy().into_owned();
+            let mut book_id = None;
+            let mut current_spine = book.first_linear_spine().unwrap_or(0);
+            let mut initial_offset = 0usize;
+            if let Some(db) = &self.history_db
+                && let Some(bid) = db.lookup_by_path(&path_str, size, mtime)
+            {
+                book_id = Some(bid);
+                if let Ok(Some(prog)) = db.load_progress(bid) {
+                    if let Some(sp) = book.find_spine_by_section_id(&prog.anchor.section_id) {
+                        current_spine = sp;
+                    }
+                    if let Some(sec) = book.sections.get(current_spine) {
+                        let (off, _) = resolve_anchor_in_text(&sec.text, &prog.anchor);
+                        initial_offset = off;
+                    }
+                }
+            }
+            let mut history = PageHistory::new();
+            history.reset_to_offset(initial_offset);
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            let tab = BookTab {
+                doc_id,
+                path: canonical.clone(),
+                title: book.title.clone(),
+                content: BookContent::Epub {
+                    book,
+                    current_spine,
+                },
+                raw_len,
+                book_id,
+                history,
+                nav_history: NavHistory::new(),
+                scroll_pixel_offset: 0.0,
+                selection: None,
+                session_key: format!("sess-{doc_id}"),
+            };
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+            self.error_banner = None;
+            if let Ok(mut st) = self.layout_state.lock() {
+                st.columns.clear();
+            }
+            if raw_len <= 16 * 1024 * 1024 {
+                self.finalize_book_hash(&canonical, size, mtime, doc_id);
+            }
+            return;
+        }
+
+        let doc = match load_txt(path, override_enc) {
             Ok(d) => d,
             Err(err) => {
-                let name = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                self.error_banner = Some(format!("'{name}' 열기 실패: {err}"));
+                self.error_banner = Some(format!("'{file_name_fallback}' 열기 실패: {err}"));
                 return;
             }
         };
@@ -465,21 +653,25 @@ impl KViewerApp {
             doc_id,
             path: canonical.clone(),
             title: doc.title,
-            encoding: doc.encoding,
-            text: doc.text,
+            content: BookContent::Txt {
+                encoding: doc.encoding,
+                text: doc.text,
+                encoding_warning,
+            },
             raw_len: doc.raw_len,
             book_id,
             history,
+            nav_history: NavHistory::new(),
             scroll_pixel_offset: 0.0,
             selection: None,
-            encoding_warning,
             session_key: format!("sess-{doc_id}"),
         };
 
         if override_enc.is_some() && !self.tabs.is_empty() {
             let keep = self.tabs[self.active_tab].history.current_start();
             let mut t = tab;
-            t.history.reset_to_offset(keep.min(t.text.len()));
+            let len = t.current_text().len();
+            t.history.reset_to_offset(keep.min(len));
             self.tabs[self.active_tab] = t;
         } else {
             self.tabs.push(tab);
@@ -491,7 +683,7 @@ impl KViewerApp {
             st.columns.clear();
         }
         // Compute BLAKE3 synchronously only for quick local indexing in small files; for > 4 MiB skip blocking.
-        if doc.raw_len <= 4 * 1024 * 1024 {
+        if doc_raw_len_ok(self.tabs[self.active_tab].raw_len) {
             self.finalize_book_hash(&canonical, size, mtime, doc_id);
         }
     }
@@ -505,7 +697,7 @@ impl KViewerApp {
             return;
         };
         let title = self.tabs[tab_idx].title.clone();
-        let enc = self.tabs[tab_idx].encoding.label().to_string();
+        let enc = self.tabs[tab_idx].encoding_label_for_db();
         let sess = self.tabs[tab_idx].session_key.clone();
         let cur_offset = self.tabs[tab_idx].history.current_start();
 
@@ -518,7 +710,16 @@ impl KViewerApp {
             if cur_offset == 0
                 && let Ok(Some(prog)) = db.load_progress(bid)
             {
-                let (off, _) = resolve_anchor_in_text(&self.tabs[tab_idx].text, &prog.anchor);
+                if let BookContent::Epub {
+                    book,
+                    current_spine,
+                } = &mut self.tabs[tab_idx].content
+                    && let Some(sp) = book.find_spine_by_section_id(&prog.anchor.section_id)
+                {
+                    *current_spine = sp;
+                }
+                let (off, _) =
+                    resolve_anchor_in_text(self.tabs[tab_idx].current_text(), &prog.anchor);
                 if off > 0 {
                     self.tabs[tab_idx].history.reset_to_offset(off);
                 }
@@ -535,7 +736,7 @@ impl KViewerApp {
             return;
         };
         let offset = tab.history.current_start();
-        let anchor = Anchor::from_text(SectionId::txt_main(), &tab.text, offset);
+        let anchor = Anchor::from_text(tab.current_section_id(), tab.current_text(), offset);
         let Some(db) = &self.history_db else {
             return;
         };
@@ -617,7 +818,10 @@ impl KViewerApp {
         if idx == self.active_tab {
             self.save_active_progress_now();
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        if let Ok(mut cache) = self.image_cache.lock() {
+            cache.evict_doc(removed.doc_id);
+        }
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.left_panel_open = false;
@@ -631,7 +835,7 @@ impl KViewerApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("TXT 파일 열기")),
+            prompt: Some(SharedString::from("책 파일 열기 (TXT, EPUB)")),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -888,26 +1092,127 @@ impl KViewerApp {
             return;
         };
         tab.selection = None;
-        if mode == ViewMode::Scroll {
-            if !reached_eof {
+        if !reached_eof {
+            if mode == ViewMode::Scroll {
                 tab.scroll_pixel_offset =
                     (tab.scroll_pixel_offset + (page_h - line_h).max(line_h)).min(page_h * 0.5);
                 tab.history.advance_to(end_offset);
                 tab.scroll_pixel_offset = 0.0;
+            } else {
+                tab.history.advance_to(end_offset);
             }
-        } else if !reached_eof {
-            tab.history.advance_to(end_offset);
+        } else if let BookContent::Epub {
+            book,
+            current_spine,
+        } = &mut tab.content
+            && let Some(next_sp) = book.next_linear_spine(*current_spine)
+        {
+            *current_spine = next_sp;
+            tab.history.go_home();
+            tab.scroll_pixel_offset = 0.0;
         }
         self.mark_progress_dirty();
     }
 
-    fn prev_screen(&mut self) {
-        let Some(tab) = self.active_tab_mut() else {
+    fn prev_screen(&mut self, window: &Window) {
+        let (col_w, page_h) = self
+            .layout_state
+            .lock()
+            .map(|st| (st.last_col_w, st.last_page_h))
+            .unwrap_or((760.0, 600.0));
+        let params = self.current_layout_params(col_w);
+        let color = hex_to_hsla(&self.settings.theme.active_colors().text);
+        let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
+        let fs = px(self.settings.font.size_px);
+        let img_cache = Arc::clone(&self.image_cache);
+
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
         tab.selection = None;
         tab.scroll_pixel_offset = 0.0;
-        let _ = tab.history.go_prev();
+        if tab.history.go_prev().is_none()
+            && let BookContent::Epub {
+                book,
+                current_spine,
+            } = &mut tab.content
+            && let Some(prev_sp) = book.prev_linear_spine(*current_spine)
+            && let Some(sec) = book.sections.get(prev_sp)
+        {
+            let mut m = GpuiMeasurer {
+                ts: window.text_system(),
+                font,
+                font_size: fs,
+                color,
+            };
+            let mut img_prov = CanvasImageProvider {
+                doc_id: tab.doc_id,
+                book,
+                section: sec,
+                cache: &img_cache,
+            };
+            let last_start = find_last_rich_page_start(sec, page_h, &params, &mut m, &mut img_prov);
+            *current_spine = prev_sp;
+            tab.history.reset_to_offset(last_start);
+        }
+        self.mark_progress_dirty();
+    }
+
+    pub fn jump_to_epub_target(
+        &mut self,
+        target_path: &str,
+        fragment: Option<&str>,
+        _is_footnote: bool,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let cur_anchor = Anchor::from_text(
+            tab.current_section_id(),
+            tab.current_text(),
+            tab.history.current_start(),
+        );
+        let BookContent::Epub {
+            book,
+            current_spine,
+        } = &mut tab.content
+        else {
+            return;
+        };
+        let Some(dest_spine) = book.find_spine_by_path(target_path) else {
+            self.status_banner = Some(format!("링크 대상을 찾을 수 없습니다: {target_path}"));
+            return;
+        };
+        let dest_offset = fragment
+            .and_then(|f| book.sections[dest_spine].id_offsets.get(f).copied())
+            .unwrap_or(0);
+        tab.nav_history.push(cur_anchor);
+        *current_spine = dest_spine;
+        tab.history.reset_to_offset(dest_offset);
+        tab.scroll_pixel_offset = 0.0;
+        tab.selection = None;
+        self.mark_progress_dirty();
+    }
+
+    pub fn go_back(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let Some(prev_anchor) = tab.nav_history.pop() else {
+            return;
+        };
+        if let BookContent::Epub {
+            book,
+            current_spine,
+        } = &mut tab.content
+            && let Some(dest_spine) = book.find_spine_by_section_id(&prev_anchor.section_id)
+        {
+            *current_spine = dest_spine;
+        }
+        let (off, _) = resolve_anchor_in_text(tab.current_text(), &prev_anchor);
+        tab.history.reset_to_offset(off);
+        tab.scroll_pixel_offset = 0.0;
+        tab.selection = None;
         self.mark_progress_dirty();
     }
 
@@ -918,7 +1223,8 @@ impl KViewerApp {
         let Some(range) = tab.selection.clone() else {
             return;
         };
-        let text = extract_selected_text(&tab.text, range);
+        let raw = extract_selected_text(tab.current_text(), range);
+        let text: String = raw.chars().filter(|&c| c != '\u{FFFC}').collect();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.status_banner = Some("선택한 본문을 복사했습니다.".into());
@@ -936,9 +1242,9 @@ impl KViewerApp {
         self.save_settings_to_disk(false);
     }
 
-    fn run_zone_action(&mut self, action: MouseZoneAction) {
+    fn run_zone_action(&mut self, action: MouseZoneAction, window: &Window) {
         match action {
-            MouseZoneAction::PrevScreen => self.prev_screen(),
+            MouseZoneAction::PrevScreen => self.prev_screen(window),
             MouseZoneAction::NextScreen => self.next_screen(),
             MouseZoneAction::ToggleTools => {
                 if self.settings.view.chrome == ChromeMode::Focus {
@@ -974,10 +1280,47 @@ impl KViewerApp {
                     self.switch_tab(next);
                 }
             }
-            Action::PrevScreen | Action::Up => self.prev_screen(),
+            Action::PrevScreen | Action::Up => self.prev_screen(window),
             Action::NextScreen | Action::Down => self.next_screen(),
+            Action::Back => self.go_back(),
+            Action::NextChapter => {
+                if let Some(tab) = self.active_tab_mut()
+                    && let BookContent::Epub {
+                        book,
+                        current_spine,
+                    } = &mut tab.content
+                    && let Some(next_sp) = book.next_linear_spine(*current_spine)
+                {
+                    *current_spine = next_sp;
+                    tab.history.go_home();
+                    tab.scroll_pixel_offset = 0.0;
+                    self.mark_progress_dirty();
+                }
+            }
+            Action::PrevChapter => {
+                if let Some(tab) = self.active_tab_mut()
+                    && let BookContent::Epub {
+                        book,
+                        current_spine,
+                    } = &mut tab.content
+                    && let Some(prev_sp) = book.prev_linear_spine(*current_spine)
+                {
+                    *current_spine = prev_sp;
+                    tab.history.go_home();
+                    tab.scroll_pixel_offset = 0.0;
+                    self.mark_progress_dirty();
+                }
+            }
             Action::Home => {
                 if let Some(tab) = self.active_tab_mut() {
+                    if let BookContent::Epub {
+                        book,
+                        current_spine,
+                    } = &mut tab.content
+                        && let Some(first_sp) = book.first_linear_spine()
+                    {
+                        *current_spine = first_sp;
+                    }
                     tab.history.go_home();
                     tab.scroll_pixel_offset = 0.0;
                 }
@@ -993,19 +1336,44 @@ impl KViewerApp {
                 let color = hex_to_hsla(&self.settings.theme.active_colors().text);
                 let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
                 let fs = px(self.settings.font.size_px);
-                let last_start = if let Some(tab) = self.active_tab_ref() {
+                let img_cache = Arc::clone(&self.image_cache);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                     let mut m = GpuiMeasurer {
                         ts: window.text_system(),
                         font,
                         font_size: fs,
                         color,
                     };
-                    find_last_page_start(&tab.text, page_h, &params, &mut m)
-                } else {
-                    0
-                };
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.history.reset_to_offset(last_start);
+                    match &mut tab.content {
+                        BookContent::Txt { text, .. } => {
+                            let last_start = find_last_page_start(text, page_h, &params, &mut m);
+                            tab.history.reset_to_offset(last_start);
+                        }
+                        BookContent::Epub {
+                            book,
+                            current_spine,
+                        } => {
+                            if let Some(last_sp) = book.last_linear_spine()
+                                && let Some(sec) = book.sections.get(last_sp)
+                            {
+                                let mut img_prov = CanvasImageProvider {
+                                    doc_id: tab.doc_id,
+                                    book,
+                                    section: sec,
+                                    cache: &img_cache,
+                                };
+                                let last_start = find_last_rich_page_start(
+                                    sec,
+                                    page_h,
+                                    &params,
+                                    &mut m,
+                                    &mut img_prov,
+                                );
+                                *current_spine = last_sp;
+                                tab.history.reset_to_offset(last_start);
+                            }
+                        }
+                    }
                     tab.scroll_pixel_offset = 0.0;
                 }
                 self.mark_progress_dirty();
@@ -1034,7 +1402,7 @@ impl KViewerApp {
                 self.left_panel_open = !self.left_panel_open;
             }
             Action::ToggleFocus => self.toggle_focus_mode(),
-            Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools),
+            Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools, window),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Cancel => {
                 if self.settings_open {
@@ -1065,7 +1433,7 @@ impl KViewerApp {
         }
     }
 
-    fn handle_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+    fn handle_wheel(&mut self, ev: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
         let dy = match ev.delta {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => p.y.as_f32() / 24.0,
@@ -1088,13 +1456,13 @@ impl KViewerApp {
                     self.next_screen();
                 } else if tab.scroll_pixel_offset < 0.0 {
                     tab.scroll_pixel_offset = 0.0;
-                    self.prev_screen();
+                    self.prev_screen(window);
                 }
             }
         } else if dy < 0.0 {
             self.next_screen();
         } else {
-            self.prev_screen();
+            self.prev_screen(window);
         }
         cx.notify();
     }
@@ -1157,22 +1525,58 @@ impl KViewerApp {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.text.is_empty() {
-            return;
+        match &mut tab.content {
+            BookContent::Txt { text, .. } => {
+                if text.is_empty() {
+                    return;
+                }
+                let approx = (text.len() as f32 * ratio) as usize;
+                let mut target = approx.min(text.len());
+                while target > 0 && !text.is_char_boundary(target) {
+                    target -= 1;
+                }
+                if target > 0
+                    && let Some(nl) = text[..target].rfind('\n')
+                {
+                    target = nl + 1;
+                }
+                tab.selection = None;
+                tab.scroll_pixel_offset = 0.0;
+                tab.history.reset_to_offset(target);
+            }
+            BookContent::Epub {
+                book,
+                current_spine,
+            } => {
+                let total = book.total_linear_bytes;
+                if total == 0 {
+                    return;
+                }
+                let target_global = ((total as f32) * ratio) as usize;
+                let mut acc = 0usize;
+                let mut chosen = book.first_linear_spine().unwrap_or(0);
+                let mut local = 0usize;
+                for (i, sec) in book.sections.iter().enumerate() {
+                    if !sec.linear {
+                        continue;
+                    }
+                    if target_global <= acc + sec.text.len() {
+                        chosen = i;
+                        local = target_global.saturating_sub(acc).min(sec.text.len());
+                        while local > 0 && !sec.text.is_char_boundary(local) {
+                            local -= 1;
+                        }
+                        break;
+                    }
+                    acc += sec.text.len();
+                    chosen = i;
+                }
+                *current_spine = chosen;
+                tab.selection = None;
+                tab.scroll_pixel_offset = 0.0;
+                tab.history.reset_to_offset(local);
+            }
         }
-        let approx = (tab.text.len() as f32 * ratio) as usize;
-        let mut target = approx.min(tab.text.len());
-        while target > 0 && !tab.text.is_char_boundary(target) {
-            target -= 1;
-        }
-        if target > 0
-            && let Some(nl) = tab.text[..target].rfind('\n')
-        {
-            target = nl + 1;
-        }
-        tab.selection = None;
-        tab.scroll_pixel_offset = 0.0;
-        tab.history.reset_to_offset(target);
         self.mark_progress_dirty();
     }
 
@@ -1193,29 +1597,61 @@ impl KViewerApp {
         let font = make_gpui_font(&self.resolved_font, self.settings.font.weight);
         let fs = px(self.settings.font.size_px);
 
-        let (title, single_end, spread_end, spread_has_right, text_len) =
-            if let Some(tab) = self.active_tab_ref() {
-                let mut m = GpuiMeasurer {
-                    ts: window.text_system(),
-                    font,
-                    font_size: fs,
-                    color,
-                };
-                let s1 = layout_one_page(&tab.text, 0, page_h, &params, &mut m);
-                let sp = layout_spread_page(&tab.text, 0, page_h, &params, &mut m);
-                (
-                    tab.title.clone(),
-                    s1.end_offset,
-                    sp.end_offset(),
-                    sp.right.is_some(),
-                    tab.text.len(),
-                )
-            } else {
-                ("none".into(), 0, 0, false, 0)
+        let (title, single_end, spread_end, spread_has_right, text_len, extra) = if let Some(tab) =
+            self.active_tab_ref()
+        {
+            let mut m = GpuiMeasurer {
+                ts: window.text_system(),
+                font,
+                font_size: fs,
+                color,
             };
+            match &tab.content {
+                BookContent::Txt { text, .. } => {
+                    let s1 = layout_one_page(text, 0, page_h, &params, &mut m);
+                    let sp = layout_spread_page(text, 0, page_h, &params, &mut m);
+                    (
+                        tab.title.clone(),
+                        s1.end_offset,
+                        sp.end_offset(),
+                        sp.right.is_some(),
+                        text.len(),
+                        String::new(),
+                    )
+                }
+                BookContent::Epub {
+                    book,
+                    current_spine,
+                } => {
+                    let sec = &book.sections[*current_spine];
+                    let mut img_prov = CanvasImageProvider {
+                        doc_id: tab.doc_id,
+                        book,
+                        section: sec,
+                        cache: &self.image_cache,
+                    };
+                    let s1 = layout_rich_page(sec, 0, page_h, &params, &mut m, &mut img_prov);
+                    let cache_bytes = self.image_cache.lock().map(|c| c.used_bytes()).unwrap_or(0);
+                    (
+                        tab.title.clone(),
+                        s1.end_offset,
+                        s1.end_offset,
+                        false,
+                        book.total_linear_bytes,
+                        format!(
+                            "format: epub\nspine_count: {}\ntoc_count: {}\nimage_cache_bytes: {cache_bytes}\n",
+                            book.sections.len(),
+                            book.toc.len(),
+                        ),
+                    )
+                }
+            }
+        } else {
+            ("none".into(), 0, 0, false, 0, String::new())
+        };
 
         let report = format!(
-            "=== k-viewer M2 Verification Report ===\n\
+            "=== k-viewer M2/M3 Verification Report ===\n\
              title: {title}\n\
              ipc_pipe: {}\n\
              data_dir: {}\n\
@@ -1226,6 +1662,7 @@ impl KViewerApp {
              single_page_1_end: {single_end}\n\
              spread_page_1_end: {spread_end}\n\
              spread_has_right: {spread_has_right}\n\
+             {extra}\
              recent_files_count: {}\n\
              recent_folders_count: {}\n",
             self.ipc_pipe_name,
@@ -1582,17 +2019,26 @@ impl Render for KViewerApp {
             .active_tab_ref()
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "k-viewer".to_string());
-        let active_enc = self.active_tab_ref().map(|t| t.encoding);
+        let active_enc = self.active_tab_ref().and_then(|t| t.txt_encoding());
+        let active_chapter_title = self
+            .active_tab_ref()
+            .and_then(|t| t.current_chapter_title().map(str::to_string));
         let has_tab = self.active_tab_ref().is_some();
         let mode = self.settings.view.mode;
 
-        let (end_offset, reached_eof, used_spread) = self
+        let (end_offset, section_reached_eof, used_spread) = self
             .layout_state
             .lock()
             .map(|st| (st.last_end_offset, st.last_reached_eof, st.last_used_spread))
             .unwrap_or((0, true, false));
-        let total_bytes = self.active_tab_ref().map(|t| t.text.len()).unwrap_or(0);
-        let progress = PageHistory::progress_percent(total_bytes, end_offset, reached_eof);
+        let (prog_cur, prog_total) = self
+            .active_tab_ref()
+            .map(|t| t.overall_progress_bytes(end_offset))
+            .unwrap_or((0, 0));
+        let reached_eof = self
+            .active_tab_ref()
+            .is_some_and(|t| t.is_at_book_eof(section_reached_eof));
+        let progress = PageHistory::progress_percent(prog_total, prog_cur, reached_eof);
         let page_num = self
             .active_tab_ref()
             .map(|t| t.history.current_page_number())
@@ -1870,7 +2316,7 @@ impl Render for KViewerApp {
 
         let body_el = match self.active_tab_ref() {
             None => self.render_start_screen(cx).into_any_element(),
-            Some(tab) if tab.text.is_empty() => div()
+            Some(tab) if tab.current_text().is_empty() => div()
                 .flex_1()
                 .w_full()
                 .flex()
@@ -1878,12 +2324,31 @@ impl Render for KViewerApp {
                 .justify_center()
                 .text_sm()
                 .text_color(muted)
-                .child(format!("'{}' — 빈 파일입니다.", tab.title))
+                .child(format!("'{}' — 빈 문서입니다.", tab.title))
                 .into_any_element(),
             Some(tab) => {
+                let (canvas_text, rich_section, epub_book) = match &tab.content {
+                    BookContent::Txt { text, .. } => (Arc::clone(text), None, None),
+                    BookContent::Epub {
+                        book,
+                        current_spine,
+                    } => {
+                        let sec = book.sections.get(*current_spine).cloned();
+                        let t: Arc<str> = sec
+                            .as_ref()
+                            .map(|s| Arc::from(s.text.as_str()))
+                            .unwrap_or_else(|| Arc::from(""));
+                        (t, sec, Some(Arc::clone(book)))
+                    }
+                };
+                let link_color = hex_to_hsla(&colors.link);
                 let canvas = ReadingCanvas {
                     doc_id: tab.doc_id,
-                    text: Arc::clone(&tab.text),
+                    section_index: tab.current_section_index(),
+                    text: canvas_text,
+                    rich_section,
+                    epub_book,
+                    image_cache: Arc::clone(&self.image_cache),
                     start_offset: tab.history.current_start(),
                     scroll_pixel_offset: tab.scroll_pixel_offset,
                     view_mode: mode,
@@ -1900,6 +2365,9 @@ impl Render for KViewerApp {
                     alignment: self.settings.view.alignment,
                     wrap: self.settings.font.wrap,
                     text_color: ink,
+                    heading_color: heading,
+                    muted_color: muted,
+                    link_color,
                     selection_bg,
                     divider_color: line,
                     selection: tab.selection.clone(),
@@ -1950,17 +2418,36 @@ impl Render for KViewerApp {
                                 cx.notify();
                                 return;
                             }
+                            // Check internal link / footnote hit before page-turn zones (R02b / R04).
+                            let hit_link = this.layout_state.lock().ok().and_then(|st| {
+                                st.link_at(ev.position.x.as_f32(), ev.position.y.as_f32())
+                            });
+                            if let Some(link_idx) = hit_link
+                                && let Some(link) = this
+                                    .active_tab_ref()
+                                    .and_then(|t| t.current_rich_section())
+                                    .and_then(|s| s.links.get(link_idx))
+                                    .cloned()
+                            {
+                                this.jump_to_epub_target(
+                                    &link.target_path,
+                                    link.fragment.as_deref(),
+                                    link.is_footnote,
+                                );
+                                cx.notify();
+                                return;
+                            }
                             let zone = if ev.position.x.as_f32() < this.stage_width * 0.5 {
                                 this.settings.mouse.left_zone
                             } else {
                                 this.settings.mouse.right_zone
                             };
-                            this.run_zone_action(zone);
+                            this.run_zone_action(zone, w);
                             cx.notify();
                         }),
                     )
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        this.handle_wheel(ev, cx);
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, w, cx| {
+                        this.handle_wheel(ev, w, cx);
                     }))
                     .child(canvas)
                     .into_any_element()
@@ -2011,7 +2498,7 @@ impl Render for KViewerApp {
                             IconName::ChevronLeft,
                             "이전 화면 · ←",
                             false,
-                            |t, _, _| t.prev_screen(),
+                            |t, w, _| t.prev_screen(w),
                             cx,
                         ))
                         .child(
@@ -2047,7 +2534,10 @@ impl Render for KViewerApp {
                             |t, _, _| t.next_screen(),
                             cx,
                         ))
-                        .child(page_label),
+                        .child(page_label)
+                        .when_some(active_chapter_title, |row, ch| {
+                            row.child(div().text_color(ink).child(format!("· {ch}")))
+                        }),
                 )
                 .child(
                     div()
@@ -2222,6 +2712,10 @@ trait WhenSomeExt: Sized {
 }
 
 impl<E: IntoElement> WhenSomeExt for E {}
+
+fn doc_raw_len_ok(raw_len: u64) -> bool {
+    raw_len <= 4 * 1024 * 1024
+}
 
 fn main() {
     let start_instant = Instant::now();

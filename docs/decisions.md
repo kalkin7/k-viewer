@@ -1,5 +1,10 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · M3 EPUB 2·3 파서·ZIP 보안·삽화 캐시 결정
+- **순수 Rust `SafeZipArchive` (`flate2` + `crc32fast`)**: 기존 `Cargo.lock`에 이미 포함된 크레이트를 재사용해 외부 무거운 ZIP 의존성 추가 없이 Central Directory 기반 Data Descriptor 호환, ZIP64 extra field, CRC32 검증, 경로 이탈 거부 및 스트리밍 해제 한도(`10,000`개 항목 / 단일 `128 MiB` / 전체 `512 MiB`)를 직접 강제한다.
+- **`roxmltree` + HTML 명명 엔티티 치환**: EPUB 2 XHTML의 `&nbsp;`, `&mdash;` 등 일반 HTML 엔티티를 숫자 참조로 치환해 파싱 호환성을 확보했다. `META-INF/encryption.xml`에서는 IDPF/Adobe 글꼴 난독화(`.ttf`/`.otf`/`.woff`/`.woff2`)만 허용하고 본문 암호화는 `EncryptedContent`로 거부한다.
+- **`RichSection` 및 `32 MiB` BGRA 이미지 캐시**: 본문 기준 문자열 규칙(문단 `\n`, 삽화 `U+FFFC`)과 `id_offsets`(인라인 `#id`를 `flush_block` 시점까지 지연해 구분 개행 `+1` 오차 방지)를 통일했다. 삽화는 디코딩 전 `into_dimensions()`로 `2천만 픽셀` 한도를 검사하고, `RgbaImage`의 R/B 채널을 교환해 GPUI `RenderImage`(BGRA)로 캐싱한다.
+
 ## 2026-12-26 · 설정 패널 UX 변경 (사용자 확정)
 - **즉시 적용·유지 모델**: 기존 `R02a`의 `적용/취소` 모델 대신, 변경 즉시 반영·저장하고 바깥 클릭·`×`·`Esc`·`닫기` 시 변경을 유지한다. 패널 열기 전으로 돌아가려면 하단 `되돌리기` 버튼을 명시적으로 누른다.
 - **설정 슬롯(3개)**: `settings.json`의 선택적 `slots`(`"1"`–`"3"`)에 `name`, `view`, `font`, `theme`을 저장해 프리셋처럼 저장·불러오기·삭제할 수 있다.

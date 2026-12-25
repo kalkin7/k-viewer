@@ -1,5 +1,37 @@
 # k-viewer 진행 기록
 
+## M3 EPUB 2·3 (완료 · 2026-12-26)
+
+### 완료한 항목
+- `crates/reader-core`: `SectionId::epub_spine`, `BlockKind`, `BlockAlignHint`, `BlockAnnotation`, `InlineSpan`, `LinkTarget`, `SectionImage`, `TocItem`, `RichSection`, `NavHistory`(`MAX_NAV_HISTORY = 50`) 추가
+- `crates/formats`:
+  - `zip_safe.rs`: 디스크 미해제 순수 Rust `SafeZipArchive` (`flate2` + `crc32fast`, ZIP64 Extra Field 및 Central Directory 기반 Data Descriptor 지원, CRC32 검증, 경로 이탈·절대 경로·드라이브 문자 거부, 항목 1만 개 / 단일 항목 `128 MiB` / 전체 해제량 `512 MiB` 한도), `ZipBuilder` 테스트 도우미
+  - `epub.rs`: DRM 없는 가변형 EPUB 2·3 파서 (`container.xml` → `encryption.xml` 글꼴 난독화만 허용 → OPF 고정판형 검사 → manifest/spine → EPUB 3 `nav` / EPUB 2 NCX 목차 → XHTML `RichSection`), HTML 명명 엔티티 치환, 스크립트·외부 URL 차단, 깨진 XML 장 폴백, 디코딩 전 이미지 `2천만 픽셀` 검사, `epub_fixtures` 합성 EPUB 2/3 생성기
+  - `T05`·`T06` 자동 테스트(EPUB 2 NCX·EPUB 3 `nav`, 역순 spine, 한글/퍼센트 인코딩 경로, `linear=no` 순회 제외·링크 허용, `#id`·각주 왕복, 누락 삽화 대체문, 외부 리소스 차단, 깨진 ZIP/암호화/고정판형 구분 오류, 경로 이탈·항목 수·128 MiB 단일 폭탄·전체 한도·2천만 픽셀 차단)
+- `crates/layout`: `InlineStyle`, `LaidOutImage`, `ImageMetricsProvider`, `TextMeasurer::measure_styled`, `HitMap::link_at`, `layout_rich_page` / `layout_rich_spread_page` / `layout_rich_scroll_slice` / `find_last_rich_page_start`, 비율 보존 삽화 및 제목·코드·캡션 비강제 양쪽 정렬(`R02c`)
+- `crates/store`: `folder.rs`에서 `.txt` 및 `.epub` 비재귀 자연 정렬 목록 지원
+- `apps/k-viewer`:
+  - `image_cache.rs`: `32 MiB` 바이트 상한 BGRA `RenderImage` `ImageLruCache` 및 디코딩 전 픽셀 한도 검사
+  - `canvas.rs`: 인라인 스타일(굵기·기울임·밑줄·제목·보조색·링크·위첨자), 비율 보존 `paint_image` 및 대체문 박스, 색상 제외 `LayoutKey`(`section_index` 포함)
+  - `panels.rs`: 좌측 `목차` 탭(수준별 들여쓰기, 현재 장 강조, 클릭 점프, `Alt+←` 이전 위치 복귀 버튼)
+  - `main.rs`: `BookContent::Txt | Epub`, 탭/드래그 앤 드롭/열기 대화상자 `.epub` 연결, `linear=no` 순회 제외 및 장 이동, 본문 링크/각주 히트 테스트 우선 처리, `Alt+←` 뒤로 가기, 복사 시 `U+FFFC` 제거, SQLite 진행 위치 저장·복원, 탭 닫기 시 이미지 캐시 정리, `--m2-verify` EPUB 보고
+
+### 실행한 명령과 결과
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **37개** 테스트 통과: `formats` 10, `layout` 11, `reader-core` 9, `store` 5, `k-viewer` 2)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`17.79 MiB`**)
+- `k-viewer.exe --m2-verify` (합성 EPUB 3 스모크) → 통과 (`0`, `startup_to_first_body_ms=296.67 ms`, `PeakWS=61.81 MiB`, `spine_count=2`, `toc_count=2`, `image_cache_bytes=4`)
+
+### 미확인·수동 확인 필요 항목
+- 실제 장편 EPUB 2/3 파일(다양한 삽화·다중 각주)을 GUI로 열어 목차 점프, 각주 왕복, 삽화 렌더링 품질 수동 체험 확인
+- 본문 `#id` 점프의 정확한 줄 단위 스크롤 정렬은 후속 실사용 피드백으로 다듬기 가능
+
+### 다음 한 가지 작업
+- **M4 독서 도구**: `R05` 본문 검색(한글 IME 조합 안전)·책갈피 UI/DB 연결, `R03` 빈 줄/강제 개행 정리, 비동기 취소·오류 복구 (`T04`·`T07`·`T08`·`T10`).
+
+---
+
 ## M2 공통 조판과 위치 (완료 · 2026-12-26)
 
 ### 완료한 항목

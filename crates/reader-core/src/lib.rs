@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EXTRACT_VERSION: u32 = 1;
@@ -13,6 +14,141 @@ pub struct SectionId(pub String);
 impl SectionId {
     pub fn txt_main() -> Self {
         Self("txt:0".to_string())
+    }
+
+    pub fn epub_spine(spine_index: usize, normalized_path: &str) -> Self {
+        Self(format!("epub:{spine_index}:{normalized_path}"))
+    }
+}
+
+/// Semantic block category extracted from XHTML (R04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading(u8),
+    Quote,
+    ListItem,
+    Preformatted,
+    Caption,
+    Image,
+    HorizontalRule,
+}
+
+/// Limited publisher alignment hint; `Inherit` follows the user's Left/Justify choice (R02c / R04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockAlignHint {
+    #[default]
+    Inherit,
+    Left,
+    Center,
+    Right,
+}
+
+/// Block-level layout annotation referencing a UTF-8 byte range in `RichSection::text`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockAnnotation {
+    pub byte_range: Range<usize>,
+    pub kind: BlockKind,
+    pub align_hint: BlockAlignHint,
+    pub extra_indent_em: f32,
+    pub font_scale: f32,
+    pub is_bold: bool,
+    pub is_muted: bool,
+}
+
+/// Inline formatting span referencing a UTF-8 byte range in `RichSection::text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub byte_range: Range<usize>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub code: bool,
+    pub superscript: bool,
+    pub link_index: Option<usize>,
+}
+
+/// Resolved internal link target inside an EPUB book (external URLs are never stored here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    pub target_path: String,
+    pub fragment: Option<String>,
+    pub is_footnote: bool,
+}
+
+/// Embedded image entry anchored to a single `U+FFFC` character in `RichSection::text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionImage {
+    pub utf8_byte_offset: usize,
+    pub resource_path: Option<String>,
+    pub alt: String,
+    pub blocked_external: bool,
+}
+
+/// Table-of-contents entry from EPUB 3 `nav`, EPUB 2 NCX, or fallback headings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocItem {
+    pub title: String,
+    pub target_path: String,
+    pub fragment: Option<String>,
+    pub level: u8,
+}
+
+/// Normalized EPUB spine section keeping block/inline structure, links, images, and `#id` anchors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RichSection {
+    pub id: SectionId,
+    pub spine_index: usize,
+    pub internal_path: String,
+    pub title: String,
+    pub linear: bool,
+    pub text: String,
+    pub hard_break_offsets: Vec<usize>,
+    pub blocks: Vec<BlockAnnotation>,
+    pub inline_spans: Vec<InlineSpan>,
+    pub links: Vec<LinkTarget>,
+    pub images: Vec<SectionImage>,
+    pub id_offsets: BTreeMap<String, usize>,
+}
+
+/// Maximum per-book navigation/footnote back history entries (R04).
+pub const MAX_NAV_HISTORY: usize = 50;
+
+/// Per-book back-navigation stack for internal links and footnote round-trips (Alt+Left).
+#[derive(Debug, Clone, Default)]
+pub struct NavHistory {
+    entries: VecDeque<Anchor>,
+}
+
+impl NavHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, anchor: Anchor) {
+        if self.entries.back() == Some(&anchor) {
+            return;
+        }
+        while self.entries.len() >= MAX_NAV_HISTORY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(anchor);
+    }
+
+    pub fn pop(&mut self) -> Option<Anchor> {
+        self.entries.pop_back()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -861,5 +997,35 @@ mod tests {
         let mut items = vec!["10화.txt", "2화.txt", "1화.txt", "20화.txt"];
         items.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(items, vec!["1화.txt", "2화.txt", "10화.txt", "20화.txt"]);
+    }
+
+    #[test]
+    fn epub_section_id_and_nav_history_cap() {
+        let sid = SectionId::epub_spine(2, "OEBPS/ch2.xhtml");
+        assert_eq!(sid.0, "epub:2:OEBPS/ch2.xhtml");
+
+        let mut nav = NavHistory::new();
+        assert!(nav.is_empty());
+        for i in 0..60 {
+            let a = Anchor {
+                section_id: sid.clone(),
+                utf8_byte_offset: i * 3,
+                context_before: String::new(),
+                context_after: format!("c{i}"),
+                extract_version: DEFAULT_EXTRACT_VERSION,
+            };
+            nav.push(a.clone());
+            // Duplicate consecutive push must be ignored.
+            nav.push(a);
+        }
+        assert_eq!(nav.len(), MAX_NAV_HISTORY);
+        let last = nav.pop().expect("last");
+        assert_eq!(last.utf8_byte_offset, 59 * 3);
+        let mut count = 1;
+        while nav.pop().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, MAX_NAV_HISTORY);
+        assert!(nav.is_empty());
     }
 }

@@ -6,6 +6,17 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## M3 측정 결과 (`--m2-verify` 합성 EPUB 3 스모크, 2026-12-26)
+- 실행 파일 크기: `17.79 MiB` (`target\release\k-viewer.exe`, bundled SQLite3 + `image` png/jpeg/gif/webp 포함)
+
+| 항목 | 실측값 | 목표 / 판정 |
+|---|---:|---|
+| 합성 EPUB 3 첫 본문 제출 (`startup_to_first_body_ms`) | `296.67 ms` | `1,000 ms` 이내 (통과) |
+| 전체 벽시계 시간 (`WallMs`, 종료 포함) | `618.0 ms` | — |
+| 최대 작업 집합 (`PeakWS`) | `61.81 MiB` | `100 MiB` 이하 (통과) |
+| 최대 Private Bytes (`PeakPriv`) | `115.16 MiB` | 참고 열 |
+| 파싱 결과 (`spine / toc / image_cache_bytes`) | `2 / 2 / 4 B` | 1×1 PNG BGRA 캐싱 확인 |
+
 ## M2 측정 결과 (`--m2-verify` 및 2프로세스 IPC, 2026-12-26)
 - 실행 파일 크기: `15.65 MiB` (`target\release\k-viewer.exe`, bundled SQLite3 포함)
 

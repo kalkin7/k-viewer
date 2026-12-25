@@ -1,17 +1,21 @@
 //! Unified ReadingCanvas supporting Single, Spread (auto-fallback < 320px), Continuous Scroll,
-//! HitMap drag selection, and 12 MiB byte-budgeted LRU layout caching (R02 / T03 / T20 / T22).
+//! EPUB rich blocks/inline styles/illustrations (32 MiB BGRA LRU cache), HitMap drag selection &
+//! link hit-testing, and 12 MiB byte-budgeted LRU layout caching (R02 / R04 / T03 / T05 / T20 / T22).
 
+use crate::image_cache::{CachedImageEntry, ImageLruCache, decode_epub_image};
+use formats::EpubBook;
 use gpui::{
-    App, Bounds, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla, InspectorElementId,
-    LayoutId, Pixels, SharedString, Style, TextAlign, TextRun, Window, WindowTextSystem, fill,
-    font, point, px, size,
+    App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, Pixels, SharedString, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, WindowTextSystem, fill, font, point, px, size,
 };
 use layout::{
-    DEFAULT_LAYOUT_CACHE_BYTES, HitMap, LayoutByteCache, LayoutParams, PageSlice, TextMeasurer,
-    layout_one_page, layout_scroll_slice, layout_spread_page, selection_rects_for_lines,
-    should_use_spread,
+    DEFAULT_LAYOUT_CACHE_BYTES, HitMap, ImageMetricsProvider, ImageSizeInfo, InlineStyle,
+    LayoutByteCache, LayoutParams, PageSlice, TextMeasurer, layout_one_page, layout_rich_page,
+    layout_rich_scroll_slice, layout_rich_spread_page, layout_scroll_slice, layout_spread_page,
+    selection_rects_for_lines, should_use_spread,
 };
-use reader_core::{TextAlignment, ViewMode, WrapPolicy};
+use reader_core::{RichSection, TextAlignment, ViewMode, WrapPolicy};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,6 +23,19 @@ use unicode_segmentation::UnicodeSegmentation;
 pub fn make_gpui_font(family: &str, weight: u16) -> Font {
     let mut f = font(family.to_string());
     f.weight = FontWeight(weight as f32);
+    f
+}
+
+pub fn make_styled_gpui_font(family: &str, base_weight: u16, style: InlineStyle) -> Font {
+    let mut f = font(family.to_string());
+    f.weight = if style.bold {
+        FontWeight(base_weight.max(700) as f32)
+    } else {
+        FontWeight(base_weight as f32)
+    };
+    if style.italic {
+        f.style = FontStyle::Italic;
+    }
     f
 }
 
@@ -30,25 +47,20 @@ pub struct GpuiMeasurer<'a> {
 }
 
 impl GpuiMeasurer<'_> {
-    fn shape_width(&self, text: &str) -> f32 {
+    fn shape_width_with(&self, text: &str, f: &Font, fs: Pixels) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let run = TextRun {
             len: text.len(),
-            font: self.font.clone(),
+            font: f.clone(),
             color: self.color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         self.ts
-            .shape_line(
-                SharedString::from(text.to_string()),
-                self.font_size,
-                &[run],
-                None,
-            )
+            .shape_line(SharedString::from(text.to_string()), fs, &[run], None)
             .width()
             .as_f32()
     }
@@ -56,15 +68,82 @@ impl GpuiMeasurer<'_> {
 
 impl TextMeasurer for GpuiMeasurer<'_> {
     fn measure_text(&mut self, text: &str) -> f32 {
-        self.shape_width(text)
+        self.shape_width_with(text, &self.font, self.font_size)
     }
 
     fn space_width(&mut self) -> f32 {
-        self.shape_width(" ")
+        self.shape_width_with(" ", &self.font, self.font_size)
     }
 
     fn em_width(&mut self) -> f32 {
-        self.shape_width("가")
+        self.shape_width_with("가", &self.font, self.font_size)
+    }
+
+    fn measure_styled(&mut self, text: &str, style: InlineStyle, font_scale: f32) -> f32 {
+        let mut f = self.font.clone();
+        if style.bold {
+            f.weight = FontWeight(f.weight.0.max(700.0));
+        }
+        if style.italic {
+            f.style = FontStyle::Italic;
+        }
+        let fs = px((self.font_size.as_f32() * font_scale).max(9.0));
+        self.shape_width_with(text, &f, fs)
+    }
+}
+
+pub struct CanvasImageProvider<'a> {
+    pub doc_id: u64,
+    pub book: &'a EpubBook,
+    pub section: &'a RichSection,
+    pub cache: &'a Arc<Mutex<ImageLruCache>>,
+}
+
+impl ImageMetricsProvider for CanvasImageProvider<'_> {
+    fn image_info(&mut self, image_index: usize) -> ImageSizeInfo {
+        let Some(img) = self.section.images.get(image_index) else {
+            return ImageSizeInfo::Fallback("그림을 불러올 수 없습니다".into());
+        };
+        if img.blocked_external {
+            return ImageSizeInfo::Fallback(if img.alt.is_empty() {
+                "외부 그림이 차단되었습니다".into()
+            } else {
+                img.alt.clone()
+            });
+        }
+        let Some(path) = &img.resource_path else {
+            return ImageSizeInfo::Fallback(if img.alt.is_empty() {
+                "그림을 불러올 수 없습니다".into()
+            } else {
+                img.alt.clone()
+            });
+        };
+        let key = (self.doc_id, path.clone());
+        let cached = self.cache.lock().ok().and_then(|mut c| c.get(&key));
+        let entry = match cached {
+            Some(e) => e,
+            None => {
+                let decoded = decode_epub_image(self.book, path);
+                if let Ok(mut c) = self.cache.lock() {
+                    c.insert(key, decoded.clone());
+                }
+                decoded
+            }
+        };
+        match entry {
+            CachedImageEntry::Ready { width, height, .. } => {
+                ImageSizeInfo::Dimensions(width, height)
+            }
+            CachedImageEntry::Failed { reason } => {
+                ImageSizeInfo::Fallback(if !img.alt.is_empty() {
+                    img.alt.clone()
+                } else if !reason.is_empty() {
+                    format!("그림을 불러올 수 없습니다 ({reason})")
+                } else {
+                    "그림을 불러올 수 없습니다".into()
+                })
+            }
+        }
     }
 }
 
@@ -72,6 +151,7 @@ impl TextMeasurer for GpuiMeasurer<'_> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LayoutKey {
     pub doc_id: u64,
+    pub section_index: usize,
     pub mode: u8,
     pub col_w_tenths: u32,
     pub page_h_tenths: u32,
@@ -143,6 +223,23 @@ impl SharedLayoutState {
         None
     }
 
+    pub fn link_at(&self, win_x: f32, win_y: f32) -> Option<usize> {
+        for col in &self.columns {
+            if win_x >= col.x
+                && win_x <= col.x + col.width
+                && win_y >= col.y
+                && win_y <= col.y + col.height
+            {
+                let local_x = win_x - col.x;
+                let local_y = win_y - col.y;
+                if let Some(idx) = col.hitmap.link_at(local_x, local_y) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
         self.columns.clear();
@@ -152,7 +249,11 @@ impl SharedLayoutState {
 
 pub struct ReadingCanvas {
     pub doc_id: u64,
+    pub section_index: usize,
     pub text: Arc<str>,
+    pub rich_section: Option<RichSection>,
+    pub epub_book: Option<Arc<EpubBook>>,
+    pub image_cache: Arc<Mutex<ImageLruCache>>,
     pub start_offset: usize,
     pub scroll_pixel_offset: f32,
     pub view_mode: ViewMode,
@@ -169,6 +270,9 @@ pub struct ReadingCanvas {
     pub alignment: TextAlignment,
     pub wrap: WrapPolicy,
     pub text_color: Hsla,
+    pub heading_color: Hsla,
+    pub muted_color: Hsla,
+    pub link_color: Hsla,
     pub selection_bg: Hsla,
     pub divider_color: Hsla,
     pub selection: Option<Range<usize>>,
@@ -184,17 +288,23 @@ struct RenderedColumn {
 }
 
 pub struct CanvasPrepaint {
+    doc_id: u64,
     columns: Vec<RenderedColumn>,
     divider_x: Option<f32>,
     divider_y: f32,
     divider_h: f32,
-    font: Font,
-    font_size: Pixels,
+    font_family: String,
+    base_weight: u16,
+    font_size_px: f32,
     color: Hsla,
+    heading_color: Hsla,
+    muted_color: Hsla,
+    link_color: Hsla,
     selection_bg: Hsla,
     divider_color: Hsla,
     letter_px: f32,
     selection: Option<Range<usize>>,
+    rich_images: Vec<Option<String>>,
 }
 
 impl Element for ReadingCanvas {
@@ -255,6 +365,7 @@ impl Element for ReadingCanvas {
 
         let key = LayoutKey {
             doc_id: self.doc_id,
+            section_index: self.section_index,
             mode: match (self.view_mode, use_spread) {
                 (ViewMode::Spread, true) => 1,
                 (ViewMode::Scroll, _) => 2,
@@ -293,7 +404,7 @@ impl Element for ReadingCanvas {
 
         let mut measurer = GpuiMeasurer {
             ts: window.text_system(),
-            font: gpui_font.clone(),
+            font: gpui_font,
             font_size,
             color: self.text_color,
         };
@@ -301,6 +412,11 @@ impl Element for ReadingCanvas {
         let mut rendered_cols = Vec::new();
         let mut divider_x = None;
         let (end_offset, reached_eof);
+        let rich_images = self
+            .rich_section
+            .as_ref()
+            .map(|s| s.images.iter().map(|i| i.resource_path.clone()).collect())
+            .unwrap_or_default();
 
         {
             let mut st = self.state.lock().expect("layout state lock");
@@ -314,7 +430,87 @@ impl Element for ReadingCanvas {
             st.last_start_offset = self.start_offset;
             st.last_scroll_offset_y = self.scroll_pixel_offset;
 
-            if use_spread {
+            if let (Some(sec), Some(book)) = (&self.rich_section, &self.epub_book) {
+                let mut img_provider = CanvasImageProvider {
+                    doc_id: self.doc_id,
+                    book,
+                    section: sec,
+                    cache: &self.image_cache,
+                };
+                if use_spread {
+                    let spread = layout_rich_spread_page(
+                        sec,
+                        self.start_offset,
+                        page_h,
+                        &params,
+                        &mut measurer,
+                        &mut img_provider,
+                    );
+                    end_offset = spread.end_offset();
+                    reached_eof = spread.reached_eof();
+                    rendered_cols.push(RenderedColumn {
+                        slice: spread.left,
+                        x: left_x,
+                        y: top_y,
+                        width: col_w,
+                        height: page_h,
+                    });
+                    if let Some(right) = spread.right {
+                        divider_x = Some(left_x + col_w + self.gap_px * 0.5);
+                        rendered_cols.push(RenderedColumn {
+                            slice: right,
+                            x: left_x + col_w + self.gap_px,
+                            y: top_y,
+                            width: col_w,
+                            height: page_h,
+                        });
+                    }
+                } else if self.view_mode == ViewMode::Scroll {
+                    let slice = layout_rich_scroll_slice(
+                        sec,
+                        self.start_offset,
+                        page_h + line_h * 2.0,
+                        &params,
+                        &mut measurer,
+                        &mut img_provider,
+                    );
+                    end_offset = slice.end_offset;
+                    reached_eof = slice.reached_eof;
+                    rendered_cols.push(RenderedColumn {
+                        slice,
+                        x: left_x,
+                        y: top_y - self.scroll_pixel_offset,
+                        width: col_w,
+                        height: page_h + line_h * 2.0,
+                    });
+                } else {
+                    let ck = (key, self.start_offset);
+                    let slice = match st.cache.get(&ck) {
+                        Some(hit) => hit,
+                        None => {
+                            let computed = layout_rich_page(
+                                sec,
+                                self.start_offset,
+                                page_h,
+                                &params,
+                                &mut measurer,
+                                &mut img_provider,
+                            );
+                            st.cache.insert(ck, computed.clone());
+                            computed
+                        }
+                    };
+                    end_offset = slice.end_offset;
+                    reached_eof = slice.reached_eof;
+                    rendered_cols.push(RenderedColumn {
+                        slice,
+                        x: left_x,
+                        y: top_y,
+                        width: col_w,
+                        height: page_h,
+                    });
+                }
+            } else if use_spread {
                 let spread = layout_spread_page(
                     &self.text,
                     self.start_offset,
@@ -402,17 +598,23 @@ impl Element for ReadingCanvas {
         }
 
         CanvasPrepaint {
+            doc_id: self.doc_id,
             columns: rendered_cols,
             divider_x,
             divider_y: top_y + 8.0,
             divider_h: (page_h - 16.0).max(0.0),
-            font: gpui_font,
-            font_size,
+            font_family: self.font_family.clone(),
+            base_weight: self.font_weight,
+            font_size_px: self.font_size_px,
             color: self.text_color,
+            heading_color: self.heading_color,
+            muted_color: self.muted_color,
+            link_color: self.link_color,
             selection_bg: self.selection_bg,
             divider_color: self.divider_color,
             letter_px: self.letter_px,
             selection: self.selection.clone(),
+            rich_images,
         }
     }
 
@@ -461,27 +663,120 @@ impl Element for ReadingCanvas {
                 if ly + line.height < clip_top || ly > clip_bot {
                     continue;
                 }
-                for seg in &line.segments {
-                    if seg.is_space {
-                        continue;
-                    }
-                    if prepaint.letter_px.abs() < f32::EPSILON {
+
+                // Paint illustration or missing/blocked fallback placeholder.
+                if let Some(img) = &line.image {
+                    let img_bounds = Bounds::new(
+                        point(px(col.x + img.x), px(ly)),
+                        size(px(img.width), px(img.height)),
+                    );
+                    if let Some(fb) = &img.fallback_text {
+                        window.paint_quad(fill(
+                            img_bounds,
+                            Hsla {
+                                a: 0.08,
+                                ..prepaint.muted_color
+                            },
+                        ));
+                        let fb_font = make_gpui_font(&prepaint.font_family, 400);
+                        let fb_fs = px((prepaint.font_size_px * 0.78).max(11.0));
                         let run = TextRun {
-                            len: seg.text.len(),
-                            font: prepaint.font.clone(),
-                            color: prepaint.color,
+                            len: fb.len(),
+                            font: fb_font,
+                            color: prepaint.muted_color,
                             background_color: None,
                             underline: None,
                             strikethrough: None,
                         };
                         let shaped = window.text_system().shape_line(
+                            SharedString::from(fb.clone()),
+                            fb_fs,
+                            &[run],
+                            None,
+                        );
+                        let tx =
+                            col.x + img.x + ((img.width - shaped.width().as_f32()).max(0.0) * 0.5);
+                        let _ = shaped.paint(
+                            point(px(tx), px(ly)),
+                            px(img.height),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else if let Some(Some(res_path)) = prepaint.rich_images.get(img.image_index) {
+                        let key = (prepaint.doc_id, res_path.clone());
+                        let cached = self.image_cache.lock().ok().and_then(|mut c| c.get(&key));
+                        if let Some(CachedImageEntry::Ready { render_image, .. }) = cached {
+                            let _ = window.paint_image(
+                                bounds,
+                                img_bounds,
+                                Corners::all(px(2.0)),
+                                render_image,
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                for seg in &line.segments {
+                    if seg.is_space {
+                        continue;
+                    }
+                    let seg_font = make_styled_gpui_font(
+                        &prepaint.font_family,
+                        prepaint.base_weight,
+                        seg.style,
+                    );
+                    let seg_scale = if seg.style.superscript {
+                        line.font_scale * 0.72
+                    } else {
+                        line.font_scale
+                    };
+                    let seg_fs = px((prepaint.font_size_px * seg_scale).max(9.0));
+                    let seg_color = if seg.style.link_index.is_some() {
+                        prepaint.link_color
+                    } else if seg.style.is_heading {
+                        prepaint.heading_color
+                    } else if seg.style.is_muted {
+                        prepaint.muted_color
+                    } else {
+                        prepaint.color
+                    };
+                    let underline = if seg.style.underline || seg.style.link_index.is_some() {
+                        Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(seg_color),
+                            wavy: false,
+                        })
+                    } else {
+                        None
+                    };
+                    let sup_dy = if seg.style.superscript {
+                        -prepaint.font_size_px * 0.22
+                    } else {
+                        0.0
+                    };
+
+                    if prepaint.letter_px.abs() < f32::EPSILON {
+                        let run = TextRun {
+                            len: seg.text.len(),
+                            font: seg_font,
+                            color: seg_color,
+                            background_color: None,
+                            underline,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
                             SharedString::from(seg.text.clone()),
-                            prepaint.font_size,
+                            seg_fs,
                             &[run],
                             None,
                         );
                         let _ = shaped.paint(
-                            point(px(col.x + seg.x), px(ly)),
+                            point(px(col.x + seg.x), px(ly + sup_dy)),
                             px(line.height),
                             TextAlign::Left,
                             None,
@@ -493,21 +788,21 @@ impl Element for ReadingCanvas {
                         for g in seg.text.graphemes(true) {
                             let run = TextRun {
                                 len: g.len(),
-                                font: prepaint.font.clone(),
-                                color: prepaint.color,
+                                font: seg_font.clone(),
+                                color: seg_color,
                                 background_color: None,
-                                underline: None,
+                                underline,
                                 strikethrough: None,
                             };
                             let shaped = window.text_system().shape_line(
                                 SharedString::from(g.to_string()),
-                                prepaint.font_size,
+                                seg_fs,
                                 &[run],
                                 None,
                             );
                             let gw = shaped.width().as_f32();
                             let _ = shaped.paint(
-                                point(px(gx), px(ly)),
+                                point(px(gx), px(ly + sup_dy)),
                                 px(line.height),
                                 TextAlign::Left,
                                 None,

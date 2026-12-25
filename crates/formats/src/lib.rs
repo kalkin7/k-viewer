@@ -1,4 +1,16 @@
-//! Format loaders for k-viewer (M1: multi-encoding TXT detection, streaming decoder, sparse index).
+//! Format loaders for k-viewer (M1: multi-encoding TXT, M3: safe ZIP & EPUB 2/3).
+
+pub mod epub;
+pub mod zip_safe;
+
+pub use epub::{
+    EpubBook, EpubError, EpubSource, epub_fixtures, load_epub, load_epub_bytes,
+    load_epub_bytes_with_limits,
+};
+pub use zip_safe::{
+    MAX_IMAGE_PIXELS, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES, SafeZipArchive,
+    ZipBuilder, ZipError, ZipLimits, ZipSource,
+};
 
 use encoding_rs::{EUC_KR, UTF_8, UTF_16BE, UTF_16LE};
 use reader_core::{LoadedSection, SectionId};
