@@ -6,6 +6,16 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## M5 측정 결과 (`--m2-verify` TXT·단일 TXT ZIP 스모크, 2026-12-26)
+- 실행 파일 크기: `18.47 MiB` (`target\release\k-viewer.exe`, bundled SQLite3 + `image` + TXT 회차 인식 + ZIP TXT 포함)
+
+| 항목 | 실측값 | 목표 / 판정 |
+|---|---:|---|
+| `한글 소설.txt` 첫 본문 제출 (`startup_to_first_body_ms`) | `300.58 ms` | `1,000 ms` 이내 (통과) |
+| `한글 소설.txt` 전체 벽시계 시간 (`WallMs`, 종료 포함) | `374.1 ms` | `txt_chapters_count=1` |
+| 임시 단일 TXT `.zip` (`단편.txt`) 첫 본문 제출 | `296.60 ms` | 목록 없이 즉시 열기 (통과) |
+| 임시 단일 TXT `.zip` 전체 벽시계 시간 (`WallMs`, 종료 포함) | `361.7 ms` | `txt_chapters_count=2`, `zip_entry=단편.txt` |
+
 ## M4 측정 결과 (`--m2-verify` TXT 스모크, 2026-12-26)
 - 실행 파일 크기: `18.24 MiB` (`target\release\k-viewer.exe`, bundled SQLite3 + `image` + 검색/IME/책갈피/TXT 정리 포함)
 

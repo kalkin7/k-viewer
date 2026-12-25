@@ -11,7 +11,10 @@ mod search_input;
 
 use assets::{IconName, SimpleTooltip, render_icon};
 use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
-use formats::{EpubBook, TextEncoding, load_epub, load_txt};
+use formats::{
+    EpubBook, TextEncoding, ZipTxtCatalog, ZipTxtEntry, inspect_zip_txt_file, load_epub, load_txt,
+    load_zip_txt_entry_from_file,
+};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -27,8 +30,10 @@ use layout::{
 use reader_core::{
     Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyMap, MouseZoneAction,
     NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings, SettingsSlot,
-    ThemeColors, ThemePreset, ViewMode, WindowState, build_cleaned_text, parse_hex_color,
-    resolve_anchor_in_text, search_sections,
+    ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState, build_cleaned_text,
+    current_txt_chapter_index, detect_txt_chapters, format_zip_member_path,
+    next_txt_chapter_offset, parse_hex_color, parse_zip_member_path, prev_txt_chapter_offset,
+    resolve_anchor_in_text, search_sections, zip_txt_book_key,
 };
 use search_input::SearchInput;
 use std::ops::Range;
@@ -194,6 +199,23 @@ pub enum SettingsTab {
     Controls,
 }
 
+#[derive(Debug, Clone)]
+pub struct ZipTxtSource {
+    pub zip_path: PathBuf,
+    pub entry_index: usize,
+    pub internal_path: String,
+    pub zip_name: String,
+    pub cp949_candidate: Option<String>,
+    pub utf8_flag: bool,
+    pub uncompressed_size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZipPickerState {
+    pub catalog: ZipTxtCatalog,
+    pub use_cp949_names: bool,
+}
+
 pub enum BookContent {
     Txt {
         encoding: TextEncoding,
@@ -201,6 +223,8 @@ pub enum BookContent {
         cleaned: Option<Arc<CleanedTextView>>,
         cleanup_flags: (bool, bool),
         encoding_warning: bool,
+        chapters: Vec<TxtChapter>,
+        zip_source: Option<ZipTxtSource>,
     },
     Epub {
         book: Arc<EpubBook>,
@@ -346,13 +370,50 @@ impl BookTab {
         }
     }
 
-    pub fn current_chapter_title(&self) -> Option<&str> {
+    pub fn current_chapter_title(&self, orig_offset: usize, detect_chapters: bool) -> Option<&str> {
         match &self.content {
-            BookContent::Txt { .. } => None,
+            BookContent::Txt { chapters, .. } => {
+                if !detect_chapters {
+                    return None;
+                }
+                let idx = current_txt_chapter_index(chapters, orig_offset)?;
+                chapters.get(idx).map(|c| c.title.as_str())
+            }
             BookContent::Epub {
                 book,
                 current_spine,
             } => book.sections.get(*current_spine).map(|s| s.title.as_str()),
+        }
+    }
+
+    pub fn storage_path_key(&self) -> String {
+        if let Some(zs) = self.zip_source() {
+            format_zip_member_path(&zs.zip_path, zs.entry_index, &zs.internal_path)
+        } else {
+            self.path.to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn zip_source(&self) -> Option<&ZipTxtSource> {
+        match &self.content {
+            BookContent::Txt { zip_source, .. } => zip_source.as_ref(),
+            BookContent::Epub { .. } => None,
+        }
+    }
+
+    /// Rescan TXT chapter headings without modifying reading position or saved anchors (R06).
+    pub fn rescan_txt_chapters(&mut self, detect_chapters: bool) {
+        if let BookContent::Txt {
+            base_text,
+            chapters,
+            ..
+        } = &mut self.content
+        {
+            *chapters = if detect_chapters {
+                detect_txt_chapters(base_text)
+            } else {
+                Vec::new()
+            };
         }
     }
 
@@ -475,6 +536,8 @@ pub struct KViewerApp {
     pub bookmarks: Vec<BookmarkRecord>,
     pub last_deleted_bookmark: Option<BookmarkRecord>,
     pub txt_raw_preview: bool,
+    pub zip_picker: Option<ZipPickerState>,
+    pub toc_display_limit: usize,
     pub last_failed_path: Option<PathBuf>,
     last_viewport_size: (f32, f32),
     pending_resize_at: Option<Instant>,
@@ -603,6 +666,8 @@ impl KViewerApp {
             bookmarks: Vec::new(),
             last_deleted_bookmark: None,
             txt_raw_preview: false,
+            zip_picker: None,
+            toc_display_limit: 200,
             last_failed_path: None,
             last_viewport_size: (0.0, 0.0),
             pending_resize_at: None,
@@ -679,12 +744,52 @@ impl KViewerApp {
     }
 
     pub fn open_or_focus_tab(&mut self, path: &Path, override_enc: Option<TextEncoding>) {
+        // Support virtual ZIP member paths from recent files or state (R06).
+        let raw_str = path.to_string_lossy();
+        if let Some((zip_path, entry_index, internal_path)) = parse_zip_member_path(&raw_str) {
+            self.open_zip_member_by_ref(&zip_path, entry_index, &internal_path, override_enc);
+            return;
+        }
+
         // Normalize comparison path for duplicate-tab detection (D11 / T21).
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let file_name_fallback = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let is_zip = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            let catalog = match inspect_zip_txt_file(&canonical) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.last_failed_path = Some(path.to_path_buf());
+                    self.error_banner = Some(format!("'{file_name_fallback}' 열기 실패: {err}"));
+                    return;
+                }
+            };
+            if let Some(single) = catalog.single_entry().cloned() {
+                self.open_zip_txt_entry(&canonical, &catalog.zip_name, &single, override_enc);
+            } else {
+                self.error_banner = None;
+                self.zip_picker = Some(ZipPickerState {
+                    catalog,
+                    use_cp949_names: false,
+                });
+            }
+            return;
+        }
+
+        let canonical_str = canonical.to_string_lossy();
         if override_enc.is_none()
             && let Some(idx) = self.tabs.iter().position(|t| {
-                let tc = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
-                tc == canonical
+                t.zip_source().is_none() && {
+                    let tc = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+                    tc.to_string_lossy() == canonical_str
+                }
             })
         {
             self.save_active_progress_now();
@@ -697,11 +802,6 @@ impl KViewerApp {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
-
-        let file_name_fallback = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
 
         if is_epub {
             let book = match load_epub(&canonical) {
@@ -816,6 +916,11 @@ impl KViewerApp {
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         let encoding_warning = !doc.detection.confident || doc.detection.had_replacement;
+        let chapters = if self.settings.text.detect_chapters {
+            detect_txt_chapters(&doc.text)
+        } else {
+            Vec::new()
+        };
         let tab = BookTab {
             doc_id,
             path: canonical.clone(),
@@ -826,6 +931,8 @@ impl KViewerApp {
                 cleaned,
                 cleanup_flags: (collapse, join_wrap),
                 encoding_warning,
+                chapters,
+                zip_source: None,
             },
             raw_len: doc.raw_len,
             book_id,
@@ -863,14 +970,200 @@ impl KViewerApp {
         self.refresh_bookmarks();
     }
 
-    fn finalize_book_hash(&mut self, path: &Path, size: i64, mtime: i64, doc_id: u64) {
-        let Ok(hash) = compute_blake3(path) else {
+    fn open_zip_member_by_ref(
+        &mut self,
+        zip_path: &Path,
+        entry_index: usize,
+        internal_path: &str,
+        override_enc: Option<TextEncoding>,
+    ) {
+        let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
+        let catalog = match inspect_zip_txt_file(&canonical) {
+            Ok(c) => c,
+            Err(err) => {
+                self.last_failed_path = Some(zip_path.to_path_buf());
+                self.error_banner = Some(format!("ZIP 열기 실패: {err}"));
+                return;
+            }
+        };
+        let found = catalog
+            .entries
+            .iter()
+            .find(|e| e.entry_index == entry_index || e.internal_path == internal_path)
+            .cloned();
+        if let Some(entry) = found {
+            self.open_zip_txt_entry(&canonical, &catalog.zip_name, &entry, override_enc);
+        } else {
+            self.last_failed_path = Some(zip_path.to_path_buf());
+            self.error_banner = Some(format!(
+                "ZIP 안에 지정한 TXT 항목을 찾을 수 없습니다: {internal_path}"
+            ));
+        }
+    }
+
+    pub fn open_zip_txt_entry(
+        &mut self,
+        zip_path: &Path,
+        zip_name: &str,
+        entry: &ZipTxtEntry,
+        override_enc: Option<TextEncoding>,
+    ) {
+        let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
+        let member_key =
+            format_zip_member_path(&canonical, entry.entry_index, &entry.internal_path);
+
+        if override_enc.is_none()
+            && let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.storage_path_key() == member_key)
+        {
+            self.save_active_progress_now();
+            self.active_tab = idx;
+            self.zip_picker = None;
+            self.error_banner = None;
+            return;
+        }
+
+        let doc = match load_zip_txt_entry_from_file(&canonical, entry, override_enc) {
+            Ok(d) => d,
+            Err(err) => {
+                self.last_failed_path = Some(canonical);
+                self.error_banner = Some(format!("'{}' 열기 실패: {err}", entry.display_name));
+                return;
+            }
+        };
+
+        self.save_active_progress_now();
+        self.reset_search_for_session_change();
+        let (size, mtime) = file_meta(&canonical).unwrap_or((doc.raw_len as i64, 0));
+
+        let mut book_id = None;
+        let mut initial_orig_offset = 0usize;
+        if let Some(db) = &self.history_db
+            && let Some(bid) = db.lookup_by_path(&member_key, size, mtime)
+        {
+            book_id = Some(bid);
+            if let Ok(Some(prog)) = db.load_progress(bid) {
+                let (off, _) = resolve_anchor_in_text(&doc.text, &prog.anchor);
+                initial_orig_offset = off;
+            }
+        }
+
+        let collapse = self.settings.text.collapse_blank_lines;
+        let join_wrap = self.settings.text.join_wrapped_lines;
+        let cleaned = if collapse || join_wrap {
+            Some(Arc::new(build_cleaned_text(&doc.text, collapse, join_wrap)))
+        } else {
+            None
+        };
+        let initial_disp_offset = if let Some(cv) = &cleaned
+            && !self.txt_raw_preview
+        {
+            cv.orig_to_display(initial_orig_offset)
+        } else {
+            initial_orig_offset
+        };
+
+        let mut history = PageHistory::new();
+        history.reset_to_offset(initial_disp_offset);
+
+        let doc_id = self.next_doc_id;
+        self.next_doc_id += 1;
+        let encoding_warning = !doc.detection.confident || doc.detection.had_replacement;
+        let chapters = if self.settings.text.detect_chapters {
+            detect_txt_chapters(&doc.text)
+        } else {
+            Vec::new()
+        };
+        let zip_source = ZipTxtSource {
+            zip_path: canonical.clone(),
+            entry_index: entry.entry_index,
+            internal_path: entry.internal_path.clone(),
+            zip_name: zip_name.to_string(),
+            cp949_candidate: entry.cp949_candidate.clone(),
+            utf8_flag: entry.utf8_flag,
+            uncompressed_size: entry.uncompressed_size,
+        };
+        let tab = BookTab {
+            doc_id,
+            path: canonical.clone(),
+            title: entry.display_name.clone(),
+            content: BookContent::Txt {
+                encoding: doc.encoding,
+                base_text: doc.text,
+                cleaned,
+                cleanup_flags: (collapse, join_wrap),
+                encoding_warning,
+                chapters,
+                zip_source: Some(zip_source),
+            },
+            raw_len: doc.raw_len,
+            book_id,
+            history,
+            nav_history: NavHistory::new(),
+            scroll_pixel_offset: 0.0,
+            selection: None,
+            session_key: format!("sess-{doc_id}"),
+        };
+
+        if override_enc.is_some() && !self.tabs.is_empty() {
+            let keep_orig = self.tabs[self.active_tab].display_to_orig(
+                self.tabs[self.active_tab].history.current_start(),
+                self.txt_raw_preview,
+            );
+            let mut t = tab;
+            let disp = t.orig_to_display(keep_orig, self.txt_raw_preview);
+            let len = t.display_text(self.txt_raw_preview).len();
+            t.history.reset_to_offset(disp.min(len));
+            self.tabs[self.active_tab] = t;
+        } else {
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+        }
+
+        self.zip_picker = None;
+        self.error_banner = None;
+        self.last_failed_path = None;
+        self.toc_display_limit = 200;
+        if let Ok(mut st) = self.layout_state.lock() {
+            st.columns.clear();
+        }
+        if size >= 0 && (size as u64) <= 16 * 1024 * 1024 {
+            self.finalize_book_hash(&canonical, size, mtime, doc_id);
+        }
+        self.refresh_bookmarks();
+    }
+
+    pub fn open_zip_picker_for_active_tab(&mut self) {
+        let Some(zsrc) = self.active_tab_ref().and_then(|t| t.zip_source()).cloned() else {
             return;
         };
-        let path_str = path.to_string_lossy().into_owned();
+        match inspect_zip_txt_file(&zsrc.zip_path) {
+            Ok(catalog) => {
+                self.zip_picker = Some(ZipPickerState {
+                    catalog,
+                    use_cp949_names: false,
+                });
+            }
+            Err(err) => {
+                self.error_banner = Some(format!("'{}' 목록 조회 실패: {err}", zsrc.zip_name));
+            }
+        }
+    }
+
+    fn finalize_book_hash(&mut self, path: &Path, size: i64, mtime: i64, doc_id: u64) {
+        let Ok(outer_hash) = compute_blake3(path) else {
+            return;
+        };
         let Some(tab_idx) = self.tabs.iter().position(|t| t.doc_id == doc_id) else {
             return;
         };
+        let book_key = match self.tabs[tab_idx].zip_source() {
+            Some(zs) => zip_txt_book_key(&outer_hash, &zs.internal_path, zs.entry_index),
+            None => outer_hash,
+        };
+        let path_str = self.tabs[tab_idx].storage_path_key();
         let title = self.tabs[tab_idx].title.clone();
         let enc = self.tabs[tab_idx].encoding_label_for_db();
         let sess = self.tabs[tab_idx].session_key.clone();
@@ -878,7 +1171,7 @@ impl KViewerApp {
 
         if let Some(db) = self.history_db.as_mut()
             && let Ok(bid) =
-                db.upsert_book_with_hash(&hash, &path_str, size, mtime, &title, Some(&enc))
+                db.upsert_book_with_hash(&book_key, &path_str, size, mtime, &title, Some(&enc))
         {
             self.tabs[tab_idx].book_id = Some(bid);
             // If moved/renamed file had prior progress and we haven't moved off 0 yet, restore it.
@@ -922,7 +1215,7 @@ impl KViewerApp {
             let (size, mtime) = file_meta(&tab.path).unwrap_or((tab.raw_len as i64, 0));
             let _ = db.save_pending(
                 &tab.session_key,
-                &tab.path.to_string_lossy(),
+                &tab.storage_path_key(),
                 size,
                 mtime,
                 &anchor,
@@ -1353,7 +1646,7 @@ impl KViewerApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("책 파일 열기 (TXT, EPUB)")),
+            prompt: Some(SharedString::from("책 파일 열기 (TXT, EPUB, ZIP)")),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -1389,9 +1682,63 @@ impl KViewerApp {
     }
 
     fn reload_encoding(&mut self, enc: TextEncoding) {
-        if let Some(path) = self.active_tab_ref().map(|t| t.path.clone()) {
+        if let Some(zs) = self.active_tab_ref().and_then(|t| t.zip_source()).cloned() {
+            let entry = ZipTxtEntry {
+                entry_index: zs.entry_index,
+                internal_path: zs.internal_path,
+                display_name: self
+                    .active_tab_ref()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default(),
+                cp949_candidate: zs.cp949_candidate,
+                utf8_flag: zs.utf8_flag,
+                uncompressed_size: zs.uncompressed_size,
+            };
+            self.open_zip_txt_entry(&zs.zip_path, &zs.zip_name, &entry, Some(enc));
+        } else if let Some(path) = self.active_tab_ref().map(|t| t.path.clone()) {
             self.open_or_focus_tab(&path, Some(enc));
         }
+    }
+
+    pub fn jump_to_txt_chapter(&mut self, orig_offset: usize) {
+        let raw_preview = self.txt_raw_preview;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+        let cur_anchor = Anchor::from_text(tab.current_section_id(), tab.current_text(), cur_orig);
+        tab.nav_history.push(cur_anchor);
+        let disp_off = tab.orig_to_display(orig_offset, raw_preview);
+        tab.history.reset_to_offset(disp_off);
+        tab.scroll_pixel_offset = 0.0;
+        tab.selection = None;
+        self.mark_progress_dirty();
+    }
+
+    pub fn toggle_detect_chapters(&mut self) {
+        let enabled = !self.settings.text.detect_chapters;
+        self.settings.text.detect_chapters = enabled;
+        for tab in &mut self.tabs {
+            tab.rescan_txt_chapters(enabled);
+        }
+        self.toc_display_limit = 200;
+        self.persist_settings_now();
+    }
+
+    pub fn rescan_active_txt_chapters(&mut self) {
+        let enabled = self.settings.text.detect_chapters;
+        let mut count = 0usize;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.rescan_txt_chapters(enabled);
+            if let BookContent::Txt { chapters, .. } = &tab.content {
+                count = chapters.len();
+            }
+        }
+        self.status_banner = Some(if enabled {
+            format!("회차를 다시 탐색했습니다 ({count}개 검출, 현재 위치 유지).")
+        } else {
+            "회차 자동 인식이 꺼져 있습니다.".into()
+        });
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -1560,6 +1907,10 @@ impl KViewerApp {
             self.status_banner = Some("설정을 다시 읽었습니다.".into());
         }
         self.settings = loaded.settings.clone();
+        let detect = self.settings.text.detect_chapters;
+        for tab in &mut self.tabs {
+            tab.rescan_txt_chapters(detect);
+        }
         self.settings_mtime = loaded.mtime;
         self.raw_settings_root = serde_json_holder::JsonValue::new(loaded);
         let available = window.text_system().all_font_names();
@@ -1571,6 +1922,10 @@ impl KViewerApp {
         match reset_settings_only(&self.settings_path) {
             Ok(loaded) => {
                 self.settings = loaded.settings.clone();
+                let detect = self.settings.text.detect_chapters;
+                for tab in &mut self.tabs {
+                    tab.rescan_txt_chapters(detect);
+                }
                 self.settings_mtime = loaded.mtime;
                 let (km, _) = KeyMap::from_settings(&self.settings);
                 self.keymap = km;
@@ -1713,6 +2068,7 @@ impl KViewerApp {
     }
 
     pub fn go_back(&mut self) {
+        let raw_preview = self.txt_raw_preview;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1728,7 +2084,8 @@ impl KViewerApp {
             *current_spine = dest_spine;
         }
         let (off, _) = resolve_anchor_in_text(tab.current_text(), &prev_anchor);
-        tab.history.reset_to_offset(off);
+        let disp_off = tab.orig_to_display(off, raw_preview);
+        tab.history.reset_to_offset(disp_off);
         tab.scroll_pixel_offset = 0.0;
         tab.selection = None;
         self.mark_progress_dirty();
@@ -1802,30 +2159,70 @@ impl KViewerApp {
             Action::NextScreen | Action::Down => self.next_screen(),
             Action::Back => self.go_back(),
             Action::NextChapter => {
-                if let Some(tab) = self.active_tab_mut()
-                    && let BookContent::Epub {
+                let raw_preview = self.txt_raw_preview;
+                let detect = self.settings.text.detect_chapters;
+                let mut moved = false;
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+                    let txt_target = match &tab.content {
+                        BookContent::Txt { chapters, .. } if detect => {
+                            next_txt_chapter_offset(chapters, cur_orig)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target_orig) = txt_target {
+                        let disp = tab.orig_to_display(target_orig, raw_preview);
+                        tab.history.reset_to_offset(disp);
+                        tab.scroll_pixel_offset = 0.0;
+                        tab.selection = None;
+                        moved = true;
+                    } else if let BookContent::Epub {
                         book,
                         current_spine,
                     } = &mut tab.content
-                    && let Some(next_sp) = book.next_linear_spine(*current_spine)
-                {
-                    *current_spine = next_sp;
-                    tab.history.go_home();
-                    tab.scroll_pixel_offset = 0.0;
+                        && let Some(next_sp) = book.next_linear_spine(*current_spine)
+                    {
+                        *current_spine = next_sp;
+                        tab.history.go_home();
+                        tab.scroll_pixel_offset = 0.0;
+                        moved = true;
+                    }
+                }
+                if moved {
                     self.mark_progress_dirty();
                 }
             }
             Action::PrevChapter => {
-                if let Some(tab) = self.active_tab_mut()
-                    && let BookContent::Epub {
+                let raw_preview = self.txt_raw_preview;
+                let detect = self.settings.text.detect_chapters;
+                let mut moved = false;
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+                    let txt_target = match &tab.content {
+                        BookContent::Txt { chapters, .. } if detect => {
+                            prev_txt_chapter_offset(chapters, cur_orig)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target_orig) = txt_target {
+                        let disp = tab.orig_to_display(target_orig, raw_preview);
+                        tab.history.reset_to_offset(disp);
+                        tab.scroll_pixel_offset = 0.0;
+                        tab.selection = None;
+                        moved = true;
+                    } else if let BookContent::Epub {
                         book,
                         current_spine,
                     } = &mut tab.content
-                    && let Some(prev_sp) = book.prev_linear_spine(*current_spine)
-                {
-                    *current_spine = prev_sp;
-                    tab.history.go_home();
-                    tab.scroll_pixel_offset = 0.0;
+                        && let Some(prev_sp) = book.prev_linear_spine(*current_spine)
+                    {
+                        *current_spine = prev_sp;
+                        tab.history.go_home();
+                        tab.scroll_pixel_offset = 0.0;
+                        moved = true;
+                    }
+                }
+                if moved {
                     self.mark_progress_dirty();
                 }
             }
@@ -1938,7 +2335,9 @@ impl KViewerApp {
             Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools, window),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Cancel => {
-                if self.settings_open {
+                if self.zip_picker.is_some() {
+                    self.zip_picker = None;
+                } else if self.settings_open {
                     self.close_settings(window);
                 } else if self.left_panel_open && self.left_tab == LeftPanelTab::Search {
                     self.cancel_search(window, cx);
@@ -2156,7 +2555,11 @@ impl KViewerApp {
             };
             match &tab.content {
                 BookContent::Txt {
-                    base_text, cleaned, ..
+                    base_text,
+                    cleaned,
+                    chapters,
+                    zip_source,
+                    ..
                 } => {
                     let text: &str = if self.txt_raw_preview {
                         base_text
@@ -2167,13 +2570,17 @@ impl KViewerApp {
                     };
                     let s1 = layout_one_page(text, 0, page_h, &params, &mut m);
                     let sp = layout_spread_page(text, 0, page_h, &params, &mut m);
+                    let zip_info = zip_source
+                        .as_ref()
+                        .map(|z| format!("zip_entry: {}\n", z.internal_path))
+                        .unwrap_or_default();
                     (
                         tab.title.clone(),
                         s1.end_offset,
                         sp.end_offset(),
                         sp.right.is_some(),
                         text.len(),
-                        String::new(),
+                        format!("txt_chapters_count: {}\n{zip_info}", chapters.len()),
                     )
                 }
                 BookContent::Epub {
@@ -2591,9 +2998,14 @@ impl Render for KViewerApp {
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "k-viewer".to_string());
         let active_enc = self.active_tab_ref().and_then(|t| t.txt_encoding());
-        let active_chapter_title = self
+        let active_orig_offset = self
             .active_tab_ref()
-            .and_then(|t| t.current_chapter_title().map(str::to_string));
+            .map(|t| t.display_to_orig(t.history.current_start(), self.txt_raw_preview))
+            .unwrap_or(0);
+        let active_chapter_title = self.active_tab_ref().and_then(|t| {
+            t.current_chapter_title(active_orig_offset, self.settings.text.detect_chapters)
+                .map(str::to_string)
+        });
         let has_tab = self.active_tab_ref().is_some();
         let mode = self.settings.view.mode;
 
@@ -3363,6 +3775,9 @@ impl Render for KViewerApp {
         if self.settings_open {
             root = root.child(panels::render_settings_panel(self, cx));
         }
+        if self.zip_picker.is_some() {
+            root = root.child(panels::render_zip_picker_overlay(self, cx));
+        }
 
         root
     }
@@ -3593,6 +4008,127 @@ mod tests {
         // Original file BLAKE3 hash must remain 100% identical.
         let hash_after = compute_blake3(&file_path).expect("hash after");
         assert_eq!(hash_before, hash_after);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t12_txt_chapter_rescan_keeps_position_and_maps_cleaned_view() {
+        let raw = "프롤로그\n\n\n\n그는 어두운\n골목을 걸었다.\n제1화 시작\n둘째 문단이다.";
+        let cleaned = build_cleaned_text(raw, true, true);
+        let chs = detect_txt_chapters(raw);
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[1].title, "제1화 시작");
+
+        // Rescanning chapters must keep anchor offset unchanged.
+        let orig_anchor = raw.find("골목을").expect("골목을");
+        let disp_before = cleaned.orig_to_display(orig_anchor);
+        let chs_rescan = detect_txt_chapters(raw);
+        assert_eq!(chs, chs_rescan);
+        assert_eq!(cleaned.display_to_orig(disp_before), orig_anchor);
+
+        // Jumping to chapter heading maps accurately into CleanedTextView.
+        let ch1_disp = cleaned.orig_to_display(chs[1].utf8_byte_offset);
+        assert!(cleaned.display_text[ch1_disp..].starts_with("제1화 시작"));
+    }
+
+    #[test]
+    fn t13_zip_txt_bookkey_isolation_and_single_open_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("k-viewer-t13-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Multi-TXT ZIP: 10화.txt and 2화.txt
+        let mut zb = formats::ZipBuilder::new();
+        zb.add_deflated("10화.txt", "제10화 마지막 전투가 시작되었다.".as_bytes());
+        zb.add_deflated("2화.txt", "제2화 첫 번째 단서를 발견했다.".as_bytes());
+        let multi_path = dir.join("소설모음.zip");
+        std::fs::write(&multi_path, zb.build()).expect("write multi");
+
+        let catalog = inspect_zip_txt_file(&multi_path).expect("inspect multi");
+        assert!(catalog.single_entry().is_none());
+        let names: Vec<_> = catalog
+            .entries
+            .iter()
+            .map(|e| e.internal_path.as_str())
+            .collect();
+        assert_eq!(names, vec!["2화.txt", "10화.txt"]);
+
+        let outer_hash = compute_blake3(&multi_path).expect("outer hash");
+        let e2 = &catalog.entries[0];
+        let e10 = &catalog.entries[1];
+        let d2 = load_zip_txt_entry_from_file(&multi_path, e2, None).expect("load 2");
+        let d10 = load_zip_txt_entry_from_file(&multi_path, e10, None).expect("load 10");
+
+        let mut db = HistoryStore::open_in_memory().expect("db");
+        let k2 = zip_txt_book_key(&outer_hash, &e2.internal_path, e2.entry_index);
+        let k10 = zip_txt_book_key(&outer_hash, &e10.internal_path, e10.entry_index);
+        let p2 = format_zip_member_path(&multi_path, e2.entry_index, &e2.internal_path);
+        let p10 = format_zip_member_path(&multi_path, e10.entry_index, &e10.internal_path);
+
+        let b2 = db
+            .upsert_book_with_hash(&k2, &p2, 100, 1, &e2.display_name, Some("UTF-8"))
+            .expect("b2");
+        let b10 = db
+            .upsert_book_with_hash(&k10, &p10, 100, 1, &e10.display_name, Some("UTF-8"))
+            .expect("b10");
+        assert_ne!(b2, b10);
+
+        let off2 = d2.text.find("첫").expect("첫");
+        let off10 = d10.text.find("전투").expect("전투");
+        let a2 = Anchor::from_text(SectionId::txt_main(), &d2.text, off2);
+        let a10 = Anchor::from_text(SectionId::txt_main(), &d10.text, off10);
+        db.save_progress(b2, &a2, off2 as i64).expect("save 2");
+        db.save_progress(b10, &a10, off10 as i64).expect("save 10");
+
+        assert_eq!(
+            db.load_progress(b2)
+                .expect("l2")
+                .expect("s2")
+                .anchor
+                .utf8_byte_offset,
+            off2
+        );
+        assert_eq!(
+            db.load_progress(b10)
+                .expect("l10")
+                .expect("s10")
+                .anchor
+                .utf8_byte_offset,
+            off10
+        );
+
+        let bm2 = db.add_bookmark(b2, &a2, "2화 책갈피").expect("bm2");
+        assert!(bm2.is_some());
+        assert_eq!(db.list_bookmarks(b2).expect("bms2").len(), 1);
+        assert!(db.list_bookmarks(b10).expect("bms10").is_empty());
+
+        // Moving the outer ZIP keeps the same BLAKE3-based BookKey and progress.
+        let moved_path = dir.join("이동됨.zip");
+        std::fs::rename(&multi_path, &moved_path).expect("rename");
+        let moved_hash = compute_blake3(&moved_path).expect("moved hash");
+        assert_eq!(outer_hash, moved_hash);
+        let k2_moved = zip_txt_book_key(&moved_hash, &e2.internal_path, e2.entry_index);
+        let p2_moved = format_zip_member_path(&moved_path, e2.entry_index, &e2.internal_path);
+        let b2_moved = db
+            .upsert_book_with_hash(
+                &k2_moved,
+                &p2_moved,
+                100,
+                1,
+                &e2.display_name,
+                Some("UTF-8"),
+            )
+            .expect("b2 moved");
+        assert_eq!(b2, b2_moved);
+
+        // Single-TXT ZIP auto-selects without picker list.
+        let mut szb = formats::ZipBuilder::new();
+        szb.add_deflated("단편.txt", "혼자 들어있는 소설.".as_bytes());
+        let single_path = dir.join("단편.zip");
+        std::fs::write(&single_path, szb.build()).expect("write single");
+        let single_cat = inspect_zip_txt_file(&single_path).expect("single cat");
+        assert!(single_cat.single_entry().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

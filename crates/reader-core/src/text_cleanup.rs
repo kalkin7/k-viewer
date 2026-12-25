@@ -124,36 +124,12 @@ fn is_divider_line(line: &str) -> bool {
 }
 
 fn is_chapter_heading_line(line: &str, _preceded_by_blank: bool) -> bool {
+    if crate::chapters::is_txt_chapter_heading(line) {
+        return true;
+    }
     let t = line.trim();
     if t.is_empty() || t.chars().count() > 80 {
         return false;
-    }
-    for kw in ["프롤로그", "에필로그", "외전", "막간", "작가의 말"] {
-        if t.starts_with(kw) {
-            return true;
-        }
-    }
-    if let Some(rest) = t.strip_prefix('제') {
-        let r = rest.trim_start();
-        let digits = r.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits > 0 {
-            let after = r[digits..].trim_start();
-            if after.starts_with('장')
-                || after.starts_with('화')
-                || after.starts_with('부')
-                || after.starts_with('편')
-                || after.starts_with('권')
-            {
-                return true;
-            }
-        }
-    }
-    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 {
-        let after = t[digits..].trim_start();
-        if after.starts_with('화') || after.starts_with('장') {
-            return true;
-        }
     }
     (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('<') && t.ends_with('>'))
 }

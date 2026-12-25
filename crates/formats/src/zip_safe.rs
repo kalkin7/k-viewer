@@ -71,9 +71,21 @@ pub enum ZipSource {
     Bytes(Arc<[u8]>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipEntryInfo {
+    pub entry_index: usize,
+    pub normalized_path: String,
+    pub cp949_path: Option<String>,
+    pub utf8_flag: bool,
+    pub uncompressed_size: u64,
+    pub is_encrypted: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ZipEntryMeta {
+    entry_index: usize,
     name: String,
+    cp949_path: Option<String>,
     flags: u16,
     method: u16,
     crc32: u32,
@@ -271,7 +283,8 @@ fn decode_entry_name(raw: &[u8], flags: u16) -> String {
 pub struct SafeZipArchive<R: Read + Seek> {
     reader: R,
     limits: ZipLimits,
-    entries: HashMap<String, ZipEntryMeta>,
+    entry_list: Vec<ZipEntryMeta>,
+    entries_by_name: HashMap<String, usize>,
     ordered_names: Vec<String>,
     total_decompressed: u64,
 }
@@ -353,12 +366,13 @@ impl<R: Read + Seek> SafeZipArchive<R> {
         let mut cd_buf = vec![0u8; cd_size as usize];
         reader.read_exact(&mut cd_buf)?;
 
-        let mut entries = HashMap::with_capacity(entry_count as usize);
+        let mut entry_list = Vec::with_capacity(entry_count as usize);
+        let mut entries_by_name = HashMap::with_capacity(entry_count as usize);
         let mut ordered_names = Vec::with_capacity(entry_count as usize);
         let mut cursor = 0usize;
         let mut declared_total: u64 = 0;
 
-        for _ in 0..entry_count {
+        for cd_index in 0..(entry_count as usize) {
             if cursor + 46 > cd_buf.len() {
                 return Err(ZipError::Corrupt(
                     "Central Directory 항목이 잘렸습니다.".into(),
@@ -419,7 +433,15 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                 }
             }
 
-            let raw_name = decode_entry_name(&cd_buf[name_start..extra_start], flags);
+            let raw_name_bytes = &cd_buf[name_start..extra_start];
+            let raw_name = decode_entry_name(raw_name_bytes, flags);
+            let cp949_raw = if flags & FLAG_UTF8 == 0 && !raw_name_bytes.is_ascii() {
+                let (decoded, _, _) = EUC_KR.decode(raw_name_bytes);
+                let cand = decoded.into_owned();
+                if cand != raw_name { Some(cand) } else { None }
+            } else {
+                None
+            };
             cursor = next_cursor;
 
             // Directory entries ending with `/` or `\` are validated then skipped.
@@ -433,6 +455,9 @@ impl<R: Read + Seek> SafeZipArchive<R> {
             if is_dir {
                 continue;
             }
+            let cp949_path = cp949_raw
+                .and_then(|c| validate_zip_entry_path(&c).ok())
+                .filter(|c| c != &normalized);
 
             if uncompressed_size > limits.max_entry_bytes {
                 return Err(ZipError::EntryTooLarge {
@@ -448,60 +473,88 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                 });
             }
 
-            if !entries.contains_key(&normalized) {
+            let list_idx = entry_list.len();
+            if !entries_by_name.contains_key(&normalized) {
                 ordered_names.push(normalized.clone());
             }
-            entries.insert(
-                normalized.clone(),
-                ZipEntryMeta {
-                    name: normalized,
-                    flags,
-                    method,
-                    crc32,
-                    compressed_size,
-                    uncompressed_size,
-                    local_header_offset,
-                },
-            );
+            entries_by_name.insert(normalized.clone(), list_idx);
+            entry_list.push(ZipEntryMeta {
+                entry_index: cd_index,
+                name: normalized,
+                cp949_path,
+                flags,
+                method,
+                crc32,
+                compressed_size,
+                uncompressed_size,
+                local_header_offset,
+            });
         }
 
         Ok(Self {
             reader,
             limits,
-            entries,
+            entry_list,
+            entries_by_name,
             ordered_names,
             total_decompressed: 0,
         })
     }
 
     pub fn has_entry(&self, normalized_path: &str) -> bool {
-        self.entries.contains_key(normalized_path)
+        self.entries_by_name.contains_key(normalized_path)
     }
 
     pub fn entry_names(&self) -> Vec<&str> {
         self.ordered_names.iter().map(String::as_str).collect()
     }
 
-    pub fn has_encrypted_entry(&self) -> Option<&str> {
-        self.ordered_names
+    pub fn entry_infos(&self) -> Vec<ZipEntryInfo> {
+        self.entry_list
             .iter()
-            .find(|n| {
-                self.entries
-                    .get(*n)
-                    .is_some_and(|m| m.flags & FLAG_ENCRYPTED != 0)
+            .map(|m| ZipEntryInfo {
+                entry_index: m.entry_index,
+                normalized_path: m.name.clone(),
+                cp949_path: m.cp949_path.clone(),
+                utf8_flag: m.flags & FLAG_UTF8 != 0,
+                uncompressed_size: m.uncompressed_size,
+                is_encrypted: m.flags & FLAG_ENCRYPTED != 0,
             })
-            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn has_encrypted_entry(&self) -> Option<&str> {
+        self.entry_list
+            .iter()
+            .find(|m| m.flags & FLAG_ENCRYPTED != 0)
+            .map(|m| m.name.as_str())
     }
 
     pub fn read_entry(&mut self, normalized_path: &str) -> Result<Vec<u8>, ZipError> {
         let meta = self
-            .entries
+            .entries_by_name
             .get(normalized_path)
+            .and_then(|&idx| self.entry_list.get(idx))
             .cloned()
             .ok_or_else(|| ZipError::NotFound(normalized_path.to_string()))?;
+        self.read_entry_meta(&meta)
+    }
 
+    pub fn read_entry_by_index(&mut self, entry_index: usize) -> Result<Vec<u8>, ZipError> {
+        let meta = self
+            .entry_list
+            .iter()
+            .find(|m| m.entry_index == entry_index)
+            .cloned()
+            .ok_or_else(|| ZipError::NotFound(format!("entry#{entry_index}")))?;
+        self.read_entry_meta(&meta)
+    }
+
+    fn read_entry_meta(&mut self, meta: &ZipEntryMeta) -> Result<Vec<u8>, ZipError> {
         if meta.flags & FLAG_ENCRYPTED != 0 {
-            return Err(ZipError::Encrypted { entry: meta.name });
+            return Err(ZipError::Encrypted {
+                entry: meta.name.clone(),
+            });
         }
 
         self.reader
@@ -538,7 +591,7 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                     entry_bytes = entry_bytes.saturating_add(n as u64);
                     if entry_bytes > self.limits.max_entry_bytes {
                         return Err(ZipError::EntryTooLarge {
-                            entry: meta.name,
+                            entry: meta.name.clone(),
                             limit: self.limits.max_entry_bytes,
                         });
                     }
@@ -546,7 +599,7 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                         > self.limits.max_total_bytes
                     {
                         return Err(ZipError::TotalTooLarge {
-                            entry: meta.name,
+                            entry: meta.name.clone(),
                             limit: self.limits.max_total_bytes,
                         });
                     }
@@ -566,7 +619,7 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                     entry_bytes = entry_bytes.saturating_add(n as u64);
                     if entry_bytes > self.limits.max_entry_bytes {
                         return Err(ZipError::EntryTooLarge {
-                            entry: meta.name,
+                            entry: meta.name.clone(),
                             limit: self.limits.max_entry_bytes,
                         });
                     }
@@ -574,7 +627,7 @@ impl<R: Read + Seek> SafeZipArchive<R> {
                         > self.limits.max_total_bytes
                     {
                         return Err(ZipError::TotalTooLarge {
-                            entry: meta.name,
+                            entry: meta.name.clone(),
                             limit: self.limits.max_total_bytes,
                         });
                     }
@@ -584,7 +637,7 @@ impl<R: Read + Seek> SafeZipArchive<R> {
             }
             method => {
                 return Err(ZipError::UnsupportedCompression {
-                    entry: meta.name,
+                    entry: meta.name.clone(),
                     method,
                 });
             }
@@ -668,6 +721,29 @@ impl ZipBuilder {
         }
         self.entries.push(BuiltEntry {
             raw_name: raw_name.as_bytes().to_vec(),
+            flags,
+            method,
+            crc32,
+            compressed,
+            uncompressed_len: data.len() as u32,
+        });
+    }
+
+    pub fn add_raw_bytes_entry(&mut self, raw_name: &[u8], data: &[u8], deflate: bool, flags: u16) {
+        let mut hasher = Crc32Hasher::new();
+        hasher.update(data);
+        let crc32 = hasher.finalize();
+
+        let (method, compressed) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            let _ = enc.write_all(data);
+            (8u16, enc.finish().unwrap_or_default())
+        } else {
+            (0u16, data.to_vec())
+        };
+
+        self.entries.push(BuiltEntry {
+            raw_name: raw_name.to_vec(),
             flags,
             method,
             crc32,

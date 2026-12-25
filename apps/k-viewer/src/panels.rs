@@ -102,7 +102,7 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                             .p_2()
                             .text_xs()
                             .text_color(muted)
-                            .child("표시할 TXT·EPUB 파일이나 하위 폴더가 없습니다."),
+                            .child("표시할 TXT·EPUB·ZIP 파일이나 하위 폴더가 없습니다."),
                     );
                 } else {
                     for (idx, entry) in app.folder_entries.iter().enumerate() {
@@ -341,13 +341,121 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                             );
                         }
                     }
-                } else {
-                    col = col.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("TXT 회차 자동 인식은 후속 단계(M5)에서 연결됩니다."),
-                    );
+                } else if let crate::BookContent::Txt {
+                    chapters,
+                    zip_source,
+                    ..
+                } = &tab.content
+                {
+                    let detect_on = app.settings.text.detect_chapters;
+                    let mut controls = div().flex().flex_wrap().gap_1().child(small_btn(
+                        "txt-toc-toggle",
+                        if detect_on {
+                            "회차 인식: 켜짐"
+                        } else {
+                            "회차 인식: 꺼짐"
+                        },
+                        detect_on,
+                        ink,
+                        accent,
+                        |this, _, _| this.toggle_detect_chapters(),
+                        cx,
+                    ));
+                    if detect_on {
+                        controls = controls.child(small_btn(
+                            "txt-toc-rescan",
+                            "다시 탐색",
+                            false,
+                            ink,
+                            accent,
+                            |this, _, _| this.rescan_active_txt_chapters(),
+                            cx,
+                        ));
+                    }
+                    if zip_source.is_some() {
+                        controls = controls.child(small_btn(
+                            "txt-zip-list",
+                            "ZIP 목록",
+                            false,
+                            accent,
+                            accent,
+                            |this, _, _| this.open_zip_picker_for_active_tab(),
+                            cx,
+                        ));
+                    }
+                    col = col.child(controls);
+
+                    if !detect_on {
+                        col = col
+                            .child(
+                                div()
+                                    .id("txt-toc-home-off")
+                                    .px_2()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(ink)
+                                    .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_to_txt_chapter(0);
+                                        this.left_panel_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("처음으로"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("회차 자동 인식이 꺼져 있습니다."),
+                            );
+                    } else {
+                        let toc_items = reader_core::txt_toc_entries(chapters);
+                        let cur_orig =
+                            tab.display_to_orig(tab.history.current_start(), app.txt_raw_preview);
+                        let cur_idx = reader_core::current_txt_chapter_index(chapters, cur_orig);
+                        let show_count = toc_items.len().min(app.toc_display_limit);
+                        for (idx, item) in toc_items.iter().take(show_count).enumerate() {
+                            let is_cur = !item.is_fallback && cur_idx == Some(idx);
+                            let target_off = item.utf8_byte_offset;
+                            col = col.child(
+                                div()
+                                    .id(("txt-toc-item", idx))
+                                    .px_2()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        Hsla { a: 0.14, ..accent }
+                                    } else {
+                                        Hsla { a: 0.0, ..ink }
+                                    })
+                                    .text_xs()
+                                    .text_color(if is_cur { accent } else { ink })
+                                    .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_txt_chapter(target_off);
+                                        this.left_panel_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(item.title.clone()),
+                            );
+                        }
+                        if toc_items.len() > app.toc_display_limit {
+                            let rem = toc_items.len() - app.toc_display_limit;
+                            col = col.child(small_btn(
+                                "txt-toc-more",
+                                format!("더 보기 (+{}건)", rem.min(200)),
+                                false,
+                                accent,
+                                accent,
+                                |this, _, _| this.toc_display_limit += 200,
+                                cx,
+                            ));
+                        }
+                    }
                 }
             } else {
                 col = col.child(
@@ -1505,6 +1613,15 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             accent,
                             |this, _, _| this.toggle_txt_raw_preview(),
                             cx,
+                        ))
+                        .child(small_btn(
+                            "txt-detect-chapters",
+                            "회차 자동 인식",
+                            app.settings.text.detect_chapters,
+                            ink,
+                            accent,
+                            |this, _, _| this.toggle_detect_chapters(),
+                            cx,
                         )),
                 )
                 .child(
@@ -1704,4 +1821,226 @@ fn stepper_row(
                 .child(div().w(px(52.0)).text_color(ink).child(val))
                 .child(small_btn(ids.1, "+", false, ink, accent, on_inc, cx)),
         )
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Overlay picker for choosing a TXT entry inside a multi-file ZIP archive (R06 / T13).
+pub fn render_zip_picker_overlay(
+    app: &KViewerApp,
+    cx: &mut Context<KViewerApp>,
+) -> impl IntoElement {
+    let colors = app.settings.theme.active_colors();
+    let bar_bg = theme_bar_bg(app.settings.theme.preset, &colors);
+    let bg = hex_to_hsla(&colors.background);
+    let ink = hex_to_hsla(&colors.text);
+    let heading = hex_to_hsla(&colors.heading);
+    let muted = hex_to_hsla(&colors.muted);
+    let accent = theme_accent(app.settings.theme.preset);
+    let line = Hsla { a: 0.16, ..ink };
+    let backdrop: Hsla = gpui::Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.42,
+    }
+    .into();
+
+    let Some(picker) = app.zip_picker.as_ref() else {
+        return div().id("zip-picker-empty").into_any_element();
+    };
+    let zip_name = picker.catalog.zip_name.clone();
+    let zip_path = picker.catalog.zip_path.clone();
+    let entry_count = picker.catalog.entries.len();
+    let has_nested = picker.catalog.has_nested_zip;
+    let has_cp949 = picker.catalog.has_cp949_candidates();
+    let use_cp949 = picker.use_cp949_names;
+
+    let mut list = div()
+        .id("zip-picker-list")
+        .max_h(px(420.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1();
+
+    for (i, entry) in picker.catalog.entries.iter().enumerate() {
+        let entry_clone = entry.clone();
+        let zip_name_clone = zip_name.clone();
+        let zip_path_clone = zip_path.clone();
+        let label = if use_cp949 {
+            entry
+                .cp949_candidate
+                .as_deref()
+                .unwrap_or(&entry.internal_path)
+                .to_string()
+        } else {
+            entry.internal_path.clone()
+        };
+        list = list.child(
+            div()
+                .id(("zip-entry", i))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(bg)
+                .border_1()
+                .border_color(line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(zp) = &zip_path_clone {
+                        this.open_zip_txt_entry(zp, &zip_name_clone, &entry_clone, None);
+                    }
+                    cx.notify();
+                }))
+                .child(div().text_xs().text_color(ink).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format_file_size(entry.uncompressed_size)),
+                ),
+        );
+    }
+
+    let mut card = div()
+        .id("zip-picker-card")
+        .w(px(520.0))
+        .max_w(px(640.0))
+        .p_5()
+        .rounded_xl()
+        .bg(bar_bg)
+        .border_1()
+        .border_color(line)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(heading)
+                                .child(zip_name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("TXT 파일 {entry_count}개 · 자연 정렬")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("zip-picker-close")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.zip_picker = None;
+                            cx.notify();
+                        }))
+                        .child(render_icon(IconName::Close, 14.0, ink)),
+                ),
+        );
+
+    if has_cp949 {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(small_btn(
+                    "zip-name-utf8",
+                    "파일명: UTF-8 우선",
+                    !use_cp949,
+                    ink,
+                    accent,
+                    |this, _, _| {
+                        if let Some(p) = &mut this.zip_picker {
+                            p.use_cp949_names = false;
+                        }
+                    },
+                    cx,
+                ))
+                .child(small_btn(
+                    "zip-name-cp949",
+                    "한국어(CP949) 후보",
+                    use_cp949,
+                    ink,
+                    accent,
+                    |this, _, _| {
+                        if let Some(p) = &mut this.zip_picker {
+                            p.use_cp949_names = true;
+                        }
+                    },
+                    cx,
+                )),
+        );
+    }
+
+    if has_nested {
+        card = card.child(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(bg)
+                .border_1()
+                .border_color(line)
+                .text_xs()
+                .text_color(muted)
+                .child("중첩된 압축 파일(.zip)은 보안 및 명세에 따라 목록에서 제외했습니다."),
+        );
+    }
+
+    card = card.child(list);
+
+    div()
+        .id("zip-picker-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(backdrop)
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.zip_picker = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
+        .into_any_element()
 }

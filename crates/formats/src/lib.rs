@@ -2,6 +2,7 @@
 
 pub mod epub;
 pub mod zip_safe;
+pub mod zip_txt;
 
 pub use epub::{
     EpubBook, EpubError, EpubSource, epub_fixtures, load_epub, load_epub_bytes,
@@ -9,7 +10,11 @@ pub use epub::{
 };
 pub use zip_safe::{
     MAX_IMAGE_PIXELS, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES, SafeZipArchive,
-    ZipBuilder, ZipError, ZipLimits, ZipSource,
+    ZipBuilder, ZipEntryInfo, ZipError, ZipLimits, ZipSource,
+};
+pub use zip_txt::{
+    ZipTxtCatalog, ZipTxtEntry, ZipTxtError, inspect_zip_txt_bytes, inspect_zip_txt_file,
+    inspect_zip_txt_reader, load_zip_txt_entry_from_bytes, load_zip_txt_entry_from_file,
 };
 
 use encoding_rs::{EUC_KR, UTF_8, UTF_16BE, UTF_16LE};

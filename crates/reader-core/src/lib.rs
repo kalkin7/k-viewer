@@ -1,8 +1,13 @@
 //! Core domain models for k-viewer. Strictly independent of GPUI and OS APIs.
 
+pub mod chapters;
 pub mod search;
 pub mod text_cleanup;
 
+pub use chapters::{
+    TxtChapter, current_txt_chapter_index, detect_txt_chapters, is_txt_chapter_heading,
+    next_txt_chapter_offset, prev_txt_chapter_offset, txt_toc_entries,
+};
 pub use search::{SearchHit, SearchSectionInput, search_section_chunked, search_sections};
 pub use text_cleanup::{CleanedTextView, TextSpanMap, build_cleaned_text};
 
@@ -952,6 +957,42 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Build an isolated SQLite `books.hash` key for a TXT entry inside a ZIP archive (R06).
+pub fn zip_txt_book_key(
+    outer_zip_blake3: &str,
+    normalized_internal_path: &str,
+    entry_index: usize,
+) -> String {
+    format!("zip:{outer_zip_blake3}:{entry_index}:{normalized_internal_path}")
+}
+
+/// Format a virtual path string representing a TXT member inside a ZIP archive.
+pub fn format_zip_member_path(
+    zip_path: &std::path::Path,
+    entry_index: usize,
+    internal_path: &str,
+) -> String {
+    format!(
+        "{}|zip|{entry_index}|{internal_path}",
+        zip_path.to_string_lossy()
+    )
+}
+
+/// Parse a virtual ZIP member path created by `format_zip_member_path`.
+pub fn parse_zip_member_path(raw: &str) -> Option<(std::path::PathBuf, usize, String)> {
+    let (zip_part, rest) = raw.split_once("|zip|")?;
+    let (idx_str, internal_path) = rest.split_once('|')?;
+    let entry_index = idx_str.parse::<usize>().ok()?;
+    if zip_part.is_empty() || internal_path.is_empty() {
+        return None;
+    }
+    Some((
+        std::path::PathBuf::from(zip_part),
+        entry_index,
+        internal_path.to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,5 +1137,22 @@ mod tests {
         }
         assert_eq!(count, MAX_NAV_HISTORY);
         assert!(nav.is_empty());
+    }
+
+    #[test]
+    fn zip_txt_book_key_and_virtual_path_round_trip() {
+        let zip_path = std::path::Path::new("D:\\novels\\모음집.zip");
+        let vpath = format_zip_member_path(zip_path, 3, "권1/2화.txt");
+        let (parsed_zip, idx, inner) = parse_zip_member_path(&vpath).expect("parse");
+        assert_eq!(parsed_zip, zip_path);
+        assert_eq!(idx, 3);
+        assert_eq!(inner, "권1/2화.txt");
+
+        assert!(parse_zip_member_path("D:\\novels\\plain.txt").is_none());
+
+        let k1 = zip_txt_book_key("abc123", "2화.txt", 0);
+        let k2 = zip_txt_book_key("abc123", "10화.txt", 1);
+        assert_ne!(k1, k2);
+        assert_eq!(k1, "zip:abc123:0:2화.txt");
     }
 }

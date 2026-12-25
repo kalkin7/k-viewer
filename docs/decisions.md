@@ -1,5 +1,10 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · M5 TXT 회차 자동 인식·ZIP 내부 TXT 결정
+- **TXT 회차 패턴 및 키워드 경계 규칙 (`crates/reader-core/src/chapters.rs`)**: 숫자+단위 패턴(`제 1장`, `제12화 귀환`, `003화` 등)은 직후 경계(끝/공백/구두점)를 요구해 조사 결합(`3화를`)을 배제하고, `프롤로그`·`에필로그`·`외전` 같은 독립 키워드는 뒤에 숫자나 구분 기호가 오지 않으면 일반 문장(`외전 본문.`, `프롤로그는 길었다.`)으로 간주해 오탐을 차단한다. `text_cleanup.rs`도 동일 판별 함수를 재사용한다.
+- **`SafeZipArchive` 인덱스·CP949 파일명 후보 (`crates/formats/src/zip_safe.rs`, `zip_txt.rs`)**: 기존 `SafeZipArchive`의 보안 한도(`10,000` 항목 / 단일 `128 MiB` / 전체 `512 MiB` / 경로 이탈 거부)를 그대로 재사용하면서 Central Directory 순번(`entry_index`) 기반 조회와 비-UTF-8 플래그 항목의 CP949(`EUC_KR`) 후보 경로를 제공한다. 중첩 `.zip`은 목록에서 제외하며 `.zip`만 든 아카이브는 `NestedArchiveNotSupported` 오류로 거부한다.
+- **ZIP TXT `BookKey` 및 가상 경로 (`crates/reader-core/src/lib.rs`)**: 외부 ZIP 파일의 BLAKE3 해시, 항목 순번, 정규화 내부 경로를 조합한 `zip:<blake3>:<entry_index>:<internal_path>`를 SQLite `books.hash`에 저장해 같은 ZIP 내 각 TXT의 진행 위치·책갈피를 격리하고, 외부 ZIP 이동 시에도 기록을 이어받는다. `paths.path` 및 최근 파일 재진입에는 `<zip_path>|zip|<entry_index>|<internal_path>` 가상 경로를 사용한다.
+
 ## 2026-12-26 · M4 검색·IME·책갈피·TXT 정리 결정
 - **순수 Rust 한글 자모 NFC 검색 (`crates/reader-core/src/search.rs`)**: 새 크레이트 추가 없이(`Cargo.lock` 불변) Unicode 3.12 한글 자모 합성 규칙과 ASCII 소문자화를 직접 구현하고, 모든 정규화 문자마다 원문 UTF-8 바이트 범위를 역매핑해 겹치는 청크 경계 중복 제거 검색(`T08`)을 제공한다.
 - **GPUI `EntityInputHandler` IME 조합 가드 (`apps/k-viewer/src/search_input.rs`)**: `marked_range`가 활성화되어 있는 동안 Enter 제출과 모든 독서 단축키(`Space`, 방향키, 숫자 등)를 차단한다. 검색 강조(`match_bg`/`active_match_bg`)는 `canvas::LayoutKey`에서 제외해 검색 중 페이지 경계가 흔들리지 않는다.

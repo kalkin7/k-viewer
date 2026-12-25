@@ -1,5 +1,37 @@
 # k-viewer 진행 기록
 
+## M5 한국어 편의 기능 (완료 · 2026-12-26)
+
+### 완료한 항목
+- `crates/reader-core`:
+  - `chapters.rs`: `R06` TXT 회차 자동 인식(`is_txt_chapter_heading`, `detect_txt_chapters`, `txt_toc_entries`, `current_txt_chapter_index`, `next_txt_chapter_offset`, `prev_txt_chapter_offset`). ‘제 1장’, ‘제12화 귀환’, ‘003화’, ‘프롤로그’, ‘에필로그’, ‘외전 2’, 대칭 장식 괄호 및 영문 키워드를 인식하고 80자 초과 줄·조사 결합·본문 문장(`그는 3화를 읽었다.`, `외전 본문.`)·숫자 단독 줄을 제외. 0건 검출 시 `처음으로` 항목만 반환 (`T12` 단위 테스트 3개)
+  - `text_cleanup.rs`: `is_chapter_heading_line`이 `chapters::is_txt_chapter_heading`을 재사용하도록 정리
+  - `lib.rs`: `zip_txt_book_key`, `format_zip_member_path`, `parse_zip_member_path` 추가 및 왕복 단위 테스트
+- `crates/formats`:
+  - `zip_safe.rs`: `ZipEntryInfo`, `entry_index`/`cp949_path` 메타, `entry_infos()`, `read_entry_by_index()`, `read_entry_meta()` 통합, `ZipBuilder::add_raw_bytes_entry()` 추가(기존 `SafeZipArchive` 보안 한도 및 EPUB 호환 유지)
+  - `zip_txt.rs`: 디스크 미해제 순수 Rust ZIP 내부 TXT 카탈로그/디코더(`inspect_zip_txt_*`, `load_zip_txt_entry_*`). `.txt`만 표시, 중첩 `.zip` 차단(`NestedArchiveNotSupported`), 자연 정렬(`2화.txt < 10화.txt`), 단일 항목 즉시 선택, UTF-8 플래그 우선 + CP949 파일명 후보 지원, `T06` 보안 한도 재사용 (`T13`·`T06` 테스트 4개)
+- `crates/store`:
+  - `folder.rs`: `.txt`·`.epub`·`.zip` 비재귀 자연 정렬 지원 및 테스트 갱신
+- `apps/k-viewer`:
+  - `main.rs`: `ZipTxtSource`/`ZipPickerState`, `BookContent::Txt`에 `chapters`·`zip_source` 추가, 가상 ZIP 멤버 경로(`|zip|`) 파싱 및 중복 탭 검사, 단일 TXT ZIP 즉시 열기 / 다중 TXT 선택 오버레이, 외부 ZIP BLAKE3 + 내부 정규화 경로 + 항목 순번 `BookKey` 격리 저장·이동 추적, 인코딩 재로드·최근 파일·드래그 앤 드롭·IPC `.zip` 연결, `settings.text.detect_chapters` 토글·재탐색(저장 위치 불변), TXT `Ctrl+PageUp`/`Ctrl+PageDown` 회차 이동 및 `Alt+←` 정리 모드 오프셋 복원, `Esc` 시 `zip_picker` 최우선 닫기, `--m2-verify` 리포트에 `txt_chapters_count`/`zip_entry` 추가, 통합 테스트 `T12`·`T13` 추가
+  - `panels.rs`: 폴더 빈 상태 문구 `.zip` 반영, 좌측 `목차` 탭 TXT 회차 목록·토글·`다시 탐색`·`ZIP 목록`·`더 보기` 연결, 우측 `조작·문서` 탭 `회차 자동 인식` 토글 추가, 반투명 `render_zip_picker_overlay`(UTF-8/CP949 파일명 후보 전환, 중첩 압축 제외 안내, `.occlude()`) 추가
+
+### 실행한 명령과 결과
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **57개** 테스트 통과: `reader-core` 18, `formats` 14, `layout` 12, `store` 6, `k-viewer` 7)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`18.47 MiB`**)
+- `k-viewer.exe --m2-verify` (`tests\fixtures\한글 소설.txt`) → 통과 (`0`, `startup_to_first_body_ms=300.58 ms`, `WallMs=374.1 ms`, `layout_revisions=1`, `txt_chapters_count=1`)
+- `k-viewer.exe --m2-verify` (임시 단일 TXT `.zip`) → 통과 (`0`, `startup_to_first_body_ms=296.60 ms`, `WallMs=361.7 ms`, `layout_revisions=1`, `txt_chapters_count=2`, `zip_entry=단편.txt`)
+
+### 미확인·수동 확인 필요 항목
+- 실제 장편 다중 TXT `.zip`(UTF-8·CP949 혼재 파일명 및 수십 개 회차)을 GUI로 열어 선택 오버레이, 파일명 후보 전환, 회차별 이어읽기 위치 격리 및 `Ctrl+PageUp`/`Ctrl+PageDown` 수동 확인
+
+### 다음 한 가지 작업
+- **M6 배포**: 사용법·지원 범위·외부 라이선스 고지(`THIRD_PARTY_NOTICES.md` 등)·Windows x64 ZIP 패키징·전체 회귀 및 성능 검증 (`T14`–`T23`).
+
+---
+
 ## M4 독서 도구 (완료 · 2026-12-26)
 
 ### 완료한 항목
