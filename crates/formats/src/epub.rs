@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use thiserror::Error;
 
 const IDPF_FONT_OBFUSCATION: &str = "http://www.idpf.org/2008/embedding";
@@ -95,6 +96,7 @@ pub struct EpubBook {
     pub sections: Vec<RichSection>,
     pub toc: Vec<TocItem>,
     pub total_linear_bytes: usize,
+    pub decompressed_bytes: Arc<AtomicU64>,
 }
 
 impl EpubBook {
@@ -145,11 +147,18 @@ impl EpubBook {
     }
 
     pub fn read_resource_bytes(&self, normalized_path: &str) -> Result<Vec<u8>, EpubError> {
-        Ok(read_entry_by_source(
-            &self.source.as_zip_source(),
-            normalized_path,
-            self.limits,
-        )?)
+        let bytes =
+            read_entry_by_source(&self.source.as_zip_source(), normalized_path, self.limits)?;
+        let prev = self
+            .decompressed_bytes
+            .fetch_add(bytes.len() as u64, AtomicOrdering::AcqRel);
+        if prev.saturating_add(bytes.len() as u64) > self.limits.max_total_bytes {
+            return Err(EpubError::from(ZipError::TotalTooLarge {
+                entry: normalized_path.to_string(),
+                limit: self.limits.max_total_bytes,
+            }));
+        }
+        Ok(bytes)
     }
 
     /// Inspect image dimensions strictly before full pixel decoding; rejects >20M pixels (R04).
@@ -581,6 +590,7 @@ fn parse_epub_from_archive<R: std::io::Read + std::io::Seek>(
         sections,
         toc,
         total_linear_bytes,
+        decompressed_bytes: Arc::new(AtomicU64::new(archive.total_decompressed())),
     })
 }
 
@@ -1956,6 +1966,33 @@ mod tests {
         let err = book
             .probe_image_dimensions("huge.png")
             .expect_err("25M pixels must fail");
+        assert!(
+            matches!(err, EpubError::SecurityLimitExceeded { .. }),
+            "got {err:?}"
+        );
+
+        // 6. Cumulative read_resource_bytes() enforces max_total_bytes across repeated calls.
+        let mut z_cum = ZipBuilder::new();
+        z_cum.add_stored("META-INF/container.xml", br#"<container version="1.0"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#);
+        z_cum.add_stored("content.opf", br#"<package><metadata/><manifest><item id="c1" href="ch1.xhtml"/><item id="im" href="blob.bin"/></manifest><spine><itemref idref="c1"/></spine></package>"#);
+        z_cum.add_stored("ch1.xhtml", br#"<html><body><p>ok</p></body></html>"#);
+        z_cum.add_stored("blob.bin", &vec![b'z'; 600]);
+        let cum_book = load_epub_bytes_with_limits(
+            &z_cum.build(),
+            "cum",
+            ZipLimits {
+                max_entries: 100,
+                max_entry_bytes: 1000,
+                max_total_bytes: 1400,
+            },
+        )
+        .expect("load cum");
+        let _ = cum_book
+            .read_resource_bytes("blob.bin")
+            .expect("first read");
+        let err = cum_book
+            .read_resource_bytes("blob.bin")
+            .expect_err("second read must exceed cumulative max_total_bytes");
         assert!(
             matches!(err, EpubError::SecurityLimitExceeded { .. }),
             "got {err:?}"

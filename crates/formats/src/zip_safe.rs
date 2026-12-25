@@ -16,6 +16,7 @@ use thiserror::Error;
 pub const MAX_ZIP_ENTRIES: usize = 10_000;
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CENTRAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 20_000_000;
 
 const SIG_LOCAL_FILE_HEADER: u32 = 0x0403_4B50;
@@ -335,7 +336,10 @@ impl<R: Read + Seek> SafeZipArchive<R> {
             reader.read_exact(&mut loc)?;
             if read_u32_le(&loc, 0)? == SIG_ZIP64_LOCATOR {
                 let zip64_eocd_off = read_u64_le(&loc, 8)?;
-                if zip64_eocd_off + 56 > file_len {
+                if zip64_eocd_off
+                    .checked_add(56)
+                    .is_none_or(|end| end > file_len)
+                {
                     return Err(ZipError::Corrupt("ZIP64 EOCD 오프셋 오류".into()));
                 }
                 reader.seek(SeekFrom::Start(zip64_eocd_off))?;
@@ -360,6 +364,11 @@ impl<R: Read + Seek> SafeZipArchive<R> {
             return Err(ZipError::Corrupt(
                 "Central Directory 범위가 파일 크기를 벗어납니다.".into(),
             ));
+        }
+        if cd_size > MAX_CENTRAL_DIR_BYTES {
+            return Err(ZipError::Corrupt(format!(
+                "Central Directory 크기({cd_size}바이트)가 한도를 초과했습니다."
+            )));
         }
 
         reader.seek(SeekFrom::Start(cd_offset))?;
@@ -507,6 +516,10 @@ impl<R: Read + Seek> SafeZipArchive<R> {
 
     pub fn entry_names(&self) -> Vec<&str> {
         self.ordered_names.iter().map(String::as_str).collect()
+    }
+
+    pub fn total_decompressed(&self) -> u64 {
+        self.total_decompressed
     }
 
     pub fn entry_infos(&self) -> Vec<ZipEntryInfo> {
@@ -805,5 +818,36 @@ impl ZipBuilder {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip64_eocd_offset_overflow_rejected_safely() {
+        // Craft a minimal ZIP with entry_count = 0xFFFF and a ZIP64 locator pointing to u64::MAX - 10.
+        let mut buf = Vec::new();
+        // ZIP64 EOCD locator (20 bytes)
+        buf.extend_from_slice(&SIG_ZIP64_LOCATOR.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // disk with zip64 eocd
+        buf.extend_from_slice(&(u64::MAX - 10).to_le_bytes()); // overflowing offset
+        buf.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        // EOCD (22 bytes)
+        buf.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let err = match SafeZipArchive::open(Cursor::new(buf), ZipLimits::default()) {
+            Ok(_) => panic!("must reject overflowing zip64 offset"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ZipError::Corrupt(_)), "got {err:?}");
     }
 }

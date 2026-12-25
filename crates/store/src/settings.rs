@@ -122,6 +122,11 @@ pub fn load_settings_detailed(path: &Path) -> SettingsLoadResult {
                 {
                     s.keys = keys;
                 }
+                if let Some(v) = obj.get("slots")
+                    && let Ok(slots) = serde_json::from_value(v.clone())
+                {
+                    s.slots = slots;
+                }
             }
             clamp_settings(&mut s, &mut warnings);
             s
@@ -156,6 +161,14 @@ fn clamp_settings(s: &mut Settings, warnings: &mut Vec<String>) {
     if !(0.0..=3.0).contains(&s.font.indent_em) {
         s.font.indent_em = s.font.indent_em.clamp(0.0, 3.0);
     }
+    if !(100..=900).contains(&s.font.weight) {
+        s.font.weight = s.font.weight.clamp(100, 900);
+        warnings.push("font.weight 범위를 100–900으로 보정했습니다.".into());
+    }
+    if !(0.0..=200.0).contains(&s.view.gap_px) {
+        s.view.gap_px = s.view.gap_px.clamp(0.0, 200.0);
+        warnings.push("view.gap_px 범위를 0–200px로 보정했습니다.".into());
+    }
     for m in &mut s.view.margin_px {
         *m = m.clamp(0.0, 120.0);
     }
@@ -180,6 +193,47 @@ fn merge_json(base: &mut Value, overlay: Value) {
     }
 }
 
+/// Atomically replace `dst` with `src` without removing `dst` beforehand.
+#[cfg(windows)]
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(StoreError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    fs::rename(src, dst)?;
+    Ok(())
+}
+
 /// Atomically write `settings.json` merging updated values into `raw_root` so unknown fields survive.
 pub fn save_settings_checked(
     path: &Path,
@@ -201,6 +255,10 @@ pub fn save_settings_checked(
 
     let updated = serde_json::to_value(settings)?;
     merge_json(raw_root, updated);
+    // Replace `slots` wholesale so deleted slots are removed from settings.json.
+    if let Value::Object(root_map) = raw_root {
+        root_map.insert("slots".to_string(), serde_json::to_value(&settings.slots)?);
+    }
     let json = serde_json::to_string_pretty(raw_root)?;
 
     let tmp_path = path.with_extension("json.tmp");
@@ -210,10 +268,7 @@ pub fn save_settings_checked(
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)?;
+    atomic_replace_file(&tmp_path, path)?;
     Ok(file_mtime(path))
 }
 
@@ -291,6 +346,64 @@ mod tests {
         save_settings_atomic(&path, &settings).expect("save settings");
         let loaded = load_settings(&path).expect("load settings");
         assert_eq!(loaded.font.size_px, 24.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_deletion_clamping_and_partial_recovery() {
+        let dir = std::env::temp_dir().join(format!("k-viewer-store-slots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut loaded = load_settings_detailed(&path);
+        loaded.settings.slots.insert(
+            "1".into(),
+            reader_core::SettingsSlot {
+                name: "테스트".into(),
+                view: loaded.settings.view.clone(),
+                font: loaded.settings.font.clone(),
+                theme: loaded.settings.theme.clone(),
+            },
+        );
+        let mt = save_settings_checked(&path, &loaded.settings, &mut loaded.raw_root, None, true)
+            .expect("save slot");
+
+        // Deleting slot must actually remove it from settings.json on disk.
+        loaded.settings.slots.remove("1");
+        let _ = save_settings_checked(&path, &loaded.settings, &mut loaded.raw_root, mt, false)
+            .expect("delete slot");
+        let reloaded = load_settings_detailed(&path);
+        assert!(
+            !reloaded.settings.slots.contains_key("1"),
+            "deleted slot must not reappear"
+        );
+
+        // Partial fallback preserves slots and clamps weight / gap_px.
+        let partial = r##"{
+  "schema_version": 1,
+  "view": { "mode": "INVALID_MODE" },
+  "font": { "weight": 9999 },
+  "slots": {
+    "2": {
+      "name": "야간",
+      "view": { "mode": "single", "chrome": "normal", "alignment": "left", "max_column_px": 760, "gap_px": 999, "margin_px": [32, 36, 32, 36] },
+      "font": { "family": "바탕", "weight": 400, "size_px": 20, "line_height": 1.7, "letter_px": 0, "paragraph_em": 0.4, "indent_em": 0, "wrap": "word" },
+      "theme": { "preset": "dark", "custom": { "background": "#202225", "text": "#CDD0D3", "heading": "#ECEFF2", "muted": "#949BA4", "link": "#7CB8E8", "match_bg": "#5B4D25", "active_match": "#8E6A1C", "match_text": "#F5F6F8" } }
+    }
+  }
+}"##;
+        fs::write(&path, partial).expect("write partial");
+        let rec = load_settings_detailed(&path);
+        assert!(rec.parse_error.is_none());
+        assert_eq!(rec.settings.font.weight, 900);
+        assert!(rec.settings.slots.contains_key("2"));
+
+        let clamp_only = r#"{"schema_version":1,"view":{"gap_px":500},"font":{"weight":50}}"#;
+        fs::write(&path, clamp_only).expect("write clamp");
+        let clamped = load_settings_detailed(&path);
+        assert_eq!(clamped.settings.view.gap_px, 200.0);
+        assert_eq!(clamped.settings.font.weight, 100);
 
         let _ = fs::remove_dir_all(&dir);
     }

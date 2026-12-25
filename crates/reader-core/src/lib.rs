@@ -889,10 +889,10 @@ fn relative_luminance(rgb: (u8, u8, u8)) -> f32 {
     0.2126 * conv(rgb.0) + 0.7152 * conv(rgb.1) + 0.0722 * conv(rgb.2)
 }
 
-/// WCAG 2.1 contrast ratio (1.0 to 21.0).
+/// WCAG 2.1 contrast ratio (1.0 to 21.0). Returns 1.0 when either hex string is invalid.
 pub fn wcag_contrast_ratio(hex1: &str, hex2: &str) -> f32 {
     let (Some(a), Some(b)) = (parse_hex_color(hex1), parse_hex_color(hex2)) else {
-        return 21.0;
+        return 1.0;
     };
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
@@ -1078,6 +1078,7 @@ mod tests {
         assert!(wcag_contrast_ratio("#FFFFFF", "#000000") > 20.0);
         assert!(wcag_contrast_ratio("#F2EDDF", "#413B30") > 4.5);
         assert!(wcag_contrast_ratio("#CCCCCC", "#DDDDDD") < 2.0);
+        assert_eq!(wcag_contrast_ratio("invalid", "#FFFFFF"), 1.0);
     }
 
     #[test]

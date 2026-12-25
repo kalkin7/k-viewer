@@ -501,14 +501,8 @@ impl Render for SearchInput {
                         cx.notify();
                     }
                     _ => {
-                        // Direct ASCII/text fallback for non-IME key events (e.g. Space or simple chars).
-                        if let Some(ch_str) = &ks.key_char
-                            && !ks.modifiers.alt
-                            && !ch_str.chars().any(|c| c.is_control())
-                        {
-                            this.state.replace_text_in_range(None, ch_str);
-                            cx.notify();
-                        }
+                        // On Windows, gpui_platform_windows runs TranslateMessage so WM_CHAR
+                        // already delivers printable keys through EntityInputHandler::replace_text_in_range.
                     }
                 }
             }))

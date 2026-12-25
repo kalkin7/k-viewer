@@ -12,8 +12,10 @@ pub struct SingleInstanceGuard {
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.mutex);
+        if !self.mutex.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.mutex);
+            }
         }
     }
 }
@@ -37,14 +39,15 @@ pub fn acquire_or_forward(
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE,
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError,
+            INVALID_HANDLE_VALUE,
         };
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+            CreateFileW, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
         };
         use windows_sys::Win32::System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-            PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
         };
         use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -67,9 +70,12 @@ pub fn acquire_or_forward(
 
         let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
         if already_exists {
-            // Secondary instance: send path (or ACTIVATE) to primary and exit.
+            // Secondary instance: resolve relative path against secondary CWD before sending.
             let payload = match forward_path {
-                Some(p) => format!("{}\n", p.to_string_lossy()),
+                Some(p) => {
+                    let resolved = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    format!("{}\n", resolved.to_string_lossy())
+                }
                 None => "__ACTIVATE__\n".to_string(),
             };
             unsafe {
@@ -110,8 +116,11 @@ pub fn acquire_or_forward(
                     let pipe = unsafe {
                         CreateNamedPipeW(
                             pipe_w.as_ptr(),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            PIPE_ACCESS_INBOUND,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | PIPE_REJECT_REMOTE_CLIENTS,
                             1,
                             4096,
                             4096,
@@ -123,7 +132,7 @@ pub fn acquire_or_forward(
                         break;
                     }
                     let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-                    if connected != 0 {
+                    if connected != 0 || unsafe { GetLastError() == ERROR_PIPE_CONNECTED } {
                         let mut buf = [0u8; 4096];
                         let mut read: u32 = 0;
                         let ok = unsafe {
@@ -190,5 +199,14 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("primary must receive forwarded path");
         assert_eq!(received, sent_path);
+
+        // Relative path forwarded from secondary is resolved to an absolute path.
+        let rel = PathBuf::from("tests/fixtures/한글 소설.txt");
+        let expected_abs = std::path::absolute(&rel).expect("abs");
+        assert!(acquire_or_forward(&name, Some(&rel)).is_none());
+        let received_rel = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive relative path");
+        assert_eq!(received_rel, expected_abs);
     }
 }

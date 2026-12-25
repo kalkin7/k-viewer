@@ -251,7 +251,6 @@ pub struct ReadingCanvas {
     pub doc_id: u64,
     pub section_index: usize,
     pub text: Arc<str>,
-    pub rich_section: Option<RichSection>,
     pub epub_book: Option<Arc<EpubBook>>,
     pub image_cache: Arc<Mutex<ImageLruCache>>,
     pub start_offset: usize,
@@ -420,9 +419,11 @@ impl Element for ReadingCanvas {
         let mut rendered_cols = Vec::new();
         let mut divider_x = None;
         let (end_offset, reached_eof);
-        let rich_images = self
-            .rich_section
-            .as_ref()
+        let epub_sec = self
+            .epub_book
+            .as_deref()
+            .and_then(|b| b.sections.get(self.section_index));
+        let rich_images = epub_sec
             .map(|s| s.images.iter().map(|i| i.resource_path.clone()).collect())
             .unwrap_or_default();
 
@@ -438,7 +439,7 @@ impl Element for ReadingCanvas {
             st.last_start_offset = self.start_offset;
             st.last_scroll_offset_y = self.scroll_pixel_offset;
 
-            if let (Some(sec), Some(book)) = (&self.rich_section, &self.epub_book) {
+            if let (Some(sec), Some(book)) = (epub_sec, self.epub_book.as_deref()) {
                 let mut img_provider = CanvasImageProvider {
                     doc_id: self.doc_id,
                     book,

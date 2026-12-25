@@ -2041,6 +2041,7 @@ pub fn render_zip_picker_overlay(
                 cx.notify();
             }),
         )
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(card)
         .into_any_element()
 }

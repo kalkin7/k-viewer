@@ -25,9 +25,6 @@ pub fn save_window_state(path: &Path, state: &WindowState) -> Result<(), StoreEr
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)?;
+    crate::settings::atomic_replace_file(&tmp, path)?;
     Ok(())
 }
