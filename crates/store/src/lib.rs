@@ -7,8 +7,8 @@ pub mod state;
 
 pub use folder::{FolderEntry, list_folder_entries};
 pub use history::{
-    BookProgress, HistoryStore, RecentFile, RecentFolder, compute_blake3, current_unix_secs,
-    file_meta,
+    BookProgress, BookmarkRecord, HistoryStore, RecentFile, RecentFolder, compute_blake3,
+    current_unix_secs, file_meta,
 };
 pub use settings::{
     SettingsLoadResult, load_settings, load_settings_detailed, reset_settings_only,

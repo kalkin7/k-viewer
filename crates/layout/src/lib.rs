@@ -2338,4 +2338,61 @@ mod tests {
         };
         assert_eq!(hitmap.link_at(fn_seg.x + 2.0, fn_line.y + 4.0), Some(0));
     }
+
+    #[test]
+    fn t04_bookmark_anchor_survives_font_resize_width_and_mode_switches() {
+        use reader_core::{Anchor, SectionId, resolve_anchor_in_text};
+
+        let mut text = String::new();
+        for i in 1..=200 {
+            text.push_str(&format!("{i:04}번째 한글 소설 문장입니다.\n"));
+        }
+        let target_sentence = "0100번째 한글 소설 문장입니다.";
+        let target_off = text.find(target_sentence).expect("target");
+        let bookmark = Anchor::from_text(SectionId::txt_main(), &text, target_off);
+
+        let configs = [
+            (18.0f32, 360.0f32, 0u8), // Single 18px narrow
+            (28.0f32, 360.0f32, 0u8), // Single 28px narrow
+            (28.0f32, 760.0f32, 1u8), // Spread 28px wide
+            (20.0f32, 760.0f32, 2u8), // Scroll 20px wide
+        ];
+        for (font_px, col_w, mode) in configs {
+            let mut m = MockMeasurer {
+                char_w: font_px,
+                space_w: font_px * 0.3,
+                em_w: font_px,
+            };
+            let params = LayoutParams {
+                column_width: col_w,
+                line_height: (font_px * 1.7).round(),
+                letter_px: 0.0,
+                paragraph_gap_px: (font_px * 0.4).round(),
+                indent_px: 0.0,
+                alignment: TextAlignment::Left,
+                wrap: WrapPolicy::Word,
+            };
+            let (resolved, _) = resolve_anchor_in_text(&text, &bookmark);
+            let slice = match mode {
+                1 => layout_spread_page(&text, resolved, 500.0, &params, &mut m).left,
+                2 => layout_scroll_slice(&text, resolved, 500.0, &params, &mut m),
+                _ => layout_one_page(&text, resolved, 500.0, &params, &mut m),
+            };
+            assert!(
+                slice.start_offset <= target_off && target_off < slice.end_offset,
+                "bookmark missing for font={font_px} col={col_w} mode={mode}"
+            );
+            let joined: String = slice
+                .lines
+                .iter()
+                .flat_map(|l| l.segments.iter().map(|s| s.text.as_str()))
+                .collect();
+            let norm_joined = joined.replace(' ', "");
+            let norm_target = target_sentence.replace(' ', "");
+            assert!(
+                norm_joined.contains(&norm_target),
+                "expected target sentence visible for font={font_px} col={col_w} mode={mode}, got {joined:?}"
+            );
+        }
+    }
 }

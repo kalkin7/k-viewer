@@ -55,6 +55,22 @@ fn zone_label(z: MouseZoneAction) -> &'static str {
     }
 }
 
+/// Format Unix timestamp (seconds) as KST `YYYY-MM-DD` without extra chrono dependency.
+fn format_unix_date(secs: i64) -> String {
+    let kst_days = (secs + 9 * 3600).div_euclid(86_400);
+    let z = kst_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl IntoElement {
     let colors = app.settings.theme.active_colors();
     let bar_bg = theme_bar_bg(app.settings.theme.preset, &colors);
@@ -343,6 +359,224 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
             }
             col
         }
+        LeftPanelTab::Bookmarks => {
+            let mut col = div().flex().flex_col().gap_2();
+            col = col.child(small_btn(
+                "bm-add-here",
+                "현재 위치 책갈피 추가 (Ctrl+B)",
+                true,
+                ink,
+                accent,
+                |this, _, _| this.toggle_bookmark_here(),
+                cx,
+            ));
+            if app.last_deleted_bookmark.is_some() {
+                col = col.child(small_btn(
+                    "bm-undo",
+                    "방금 삭제한 책갈피 되돌리기",
+                    false,
+                    accent,
+                    accent,
+                    |this, _, _| this.undo_delete_bookmark(),
+                    cx,
+                ));
+            }
+            if app.bookmarks.is_empty() {
+                col = col.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("저장된 책갈피가 없습니다."),
+                );
+            } else {
+                for (i, bm) in app.bookmarks.iter().enumerate() {
+                    let anchor = bm.anchor.clone();
+                    let bm_id = bm.id;
+                    let sec_label = if bm.anchor.section_id.0.starts_with("epub:") {
+                        bm.anchor
+                            .section_id
+                            .0
+                            .split(':')
+                            .nth(2)
+                            .unwrap_or("장")
+                            .to_string()
+                    } else {
+                        "본문".to_string()
+                    };
+                    let excerpt = if bm.excerpt.is_empty() {
+                        "(빈 위치)".to_string()
+                    } else {
+                        bm.excerpt.clone()
+                    };
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(line)
+                            .child(
+                                div()
+                                    .id(("bm-open", i))
+                                    .flex_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_anchor(&anchor, true);
+                                        this.left_panel_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(heading)
+                                            .child(format!(
+                                                "{sec_label} · {}",
+                                                format_unix_date(bm.created_at)
+                                            )),
+                                    )
+                                    .child(div().text_xs().text_color(ink).child(excerpt)),
+                            )
+                            .child(small_btn(
+                                ("bm-del", i),
+                                "×",
+                                false,
+                                muted,
+                                accent,
+                                move |this, _, _| this.delete_bookmark_by_id(bm_id),
+                                cx,
+                            )),
+                    );
+                }
+            }
+            col
+        }
+        LeftPanelTab::Search => {
+            app.search_input.update(cx, |input, _| {
+                input.set_colors(bg, ink, muted, accent, line);
+            });
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(app.search_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(small_btn(
+                            "sr-run",
+                            "검색",
+                            true,
+                            ink,
+                            accent,
+                            |this, _, cx| {
+                                let q = this.search_input.read(cx).text().to_string();
+                                this.start_search(q, cx);
+                            },
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "sr-prev",
+                            "이전",
+                            false,
+                            ink,
+                            accent,
+                            |this, _, _| this.cycle_search_hit(false),
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "sr-next",
+                            "다음",
+                            false,
+                            ink,
+                            accent,
+                            |this, _, _| this.cycle_search_hit(true),
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "sr-cancel",
+                            "취소",
+                            false,
+                            muted,
+                            accent,
+                            |this, w, cx| this.cancel_search(w, cx),
+                            cx,
+                        )),
+                );
+
+            if app.search_in_progress {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(accent)
+                        .child("본문을 검색하는 중..."),
+                );
+            } else if !app.search_query.is_empty() {
+                col = col.child(div().text_xs().text_color(muted).child(format!(
+                    "'{}' — {}건 일치",
+                    app.search_query,
+                    app.search_results.len()
+                )));
+            }
+
+            let show_count = app.search_results.len().min(app.search_display_limit);
+            for (i, hit) in app.search_results.iter().take(show_count).enumerate() {
+                let is_active = app.search_active_idx == Some(i);
+                col = col.child(
+                    div()
+                        .id(("sr-hit", i))
+                        .p_2()
+                        .rounded_md()
+                        .bg(if is_active {
+                            Hsla { a: 0.16, ..accent }
+                        } else {
+                            bg
+                        })
+                        .border_1()
+                        .border_color(if is_active { accent } else { line })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .hover(|s| s.bg(Hsla { a: 0.10, ..accent }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_search_hit(i, true);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_active { accent } else { muted })
+                                .child(hit.section_title.clone()),
+                        )
+                        .child(div().text_xs().text_color(ink).child(hit.excerpt.clone())),
+                );
+            }
+            if app.search_results.len() > app.search_display_limit {
+                let rem = app.search_results.len() - app.search_display_limit;
+                col = col.child(small_btn(
+                    "sr-more",
+                    format!("더 보기 (+{}건)", rem.min(100)),
+                    false,
+                    accent,
+                    accent,
+                    |this, _, _| this.search_display_limit += 100,
+                    cx,
+                ));
+            }
+            col
+        }
     };
 
     div()
@@ -427,6 +661,27 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                     ink,
                     accent,
                     |this, _, _| this.left_tab = LeftPanelTab::Toc,
+                    cx,
+                ))
+                .child(small_btn(
+                    "lt-bm",
+                    "책갈피",
+                    app.left_tab == LeftPanelTab::Bookmarks,
+                    ink,
+                    accent,
+                    |this, _, _| {
+                        this.refresh_bookmarks();
+                        this.left_tab = LeftPanelTab::Bookmarks;
+                    },
+                    cx,
+                ))
+                .child(small_btn(
+                    "lt-search",
+                    "검색",
+                    app.left_tab == LeftPanelTab::Search,
+                    ink,
+                    accent,
+                    |this, w, cx| this.open_search_panel(w, cx),
                     cx,
                 )),
         )
@@ -1200,6 +1455,55 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                 this.settings.mouse.right_zone = MouseZoneAction::NextScreen;
                                 this.persist_settings_now();
                             },
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child("TXT 문단 정리 (원본 파일 비변경)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(small_btn(
+                            "txt-collapse-blank",
+                            "연속 빈 줄 정리",
+                            app.settings.text.collapse_blank_lines,
+                            ink,
+                            accent,
+                            |this, _, _| {
+                                this.settings.text.collapse_blank_lines =
+                                    !this.settings.text.collapse_blank_lines;
+                                this.apply_txt_cleanup_settings();
+                            },
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "txt-join-wrap",
+                            "강제 개행 연결",
+                            app.settings.text.join_wrapped_lines,
+                            ink,
+                            accent,
+                            |this, _, _| {
+                                this.settings.text.join_wrapped_lines =
+                                    !this.settings.text.join_wrapped_lines;
+                                this.apply_txt_cleanup_settings();
+                            },
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "txt-raw-preview",
+                            "원문 보기",
+                            app.txt_raw_preview,
+                            ink,
+                            accent,
+                            |this, _, _| this.toggle_txt_raw_preview(),
                             cx,
                         )),
                 )

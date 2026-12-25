@@ -1,5 +1,11 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · M4 검색·IME·책갈피·TXT 정리 결정
+- **순수 Rust 한글 자모 NFC 검색 (`crates/reader-core/src/search.rs`)**: 새 크레이트 추가 없이(`Cargo.lock` 불변) Unicode 3.12 한글 자모 합성 규칙과 ASCII 소문자화를 직접 구현하고, 모든 정규화 문자마다 원문 UTF-8 바이트 범위를 역매핑해 겹치는 청크 경계 중복 제거 검색(`T08`)을 제공한다.
+- **GPUI `EntityInputHandler` IME 조합 가드 (`apps/k-viewer/src/search_input.rs`)**: `marked_range`가 활성화되어 있는 동안 Enter 제출과 모든 독서 단축키(`Space`, 방향키, 숫자 등)를 차단한다. 검색 강조(`match_bg`/`active_match_bg`)는 `canvas::LayoutKey`에서 제외해 검색 중 페이지 경계가 흔들리지 않는다.
+- **`CleanedTextView` 양방향 매핑 및 `AsyncGenerationGuard`**: TXT 표시 정리(`R03-3`)는 `base_text`를 수정하지 않고 표시 뷰와 양방향 스팬 테이블을 유지한다. 진행 위치·책갈피·검색 결과는 항상 원문 오프셋 기준이며, 숨겨진 빈 줄 위치는 다음 표시 글자로 스냅한다. 회차 제목 휴리스틱은 빈 줄 직후 짧은 일반 문장을 잘못 보호하지 않도록 명시적 패턴과 괄호 제목으로 제한했다. `AsyncGenerationGuard`는 책 전환/닫기 시 `session_id`와 `query_id`를 동시에 올려 진행 중 검색을 즉시 취소한다(`T07`).
+- **추가 의존성 없는 KST 날짜 표기**: 책갈피 생성 일시는 `chrono` 등 외부 크레이트 없이 순수 Rust(Howard Hinnant civil-from-days)로 `YYYY-MM-DD`(KST) 형식으로 렌더링한다.
+
 ## 2026-12-26 · M3 EPUB 2·3 파서·ZIP 보안·삽화 캐시 결정
 - **순수 Rust `SafeZipArchive` (`flate2` + `crc32fast`)**: 기존 `Cargo.lock`에 이미 포함된 크레이트를 재사용해 외부 무거운 ZIP 의존성 추가 없이 Central Directory 기반 Data Descriptor 호환, ZIP64 extra field, CRC32 검증, 경로 이탈 거부 및 스트리밍 해제 한도(`10,000`개 항목 / 단일 `128 MiB` / 전체 `512 MiB`)를 직접 강제한다.
 - **`roxmltree` + HTML 명명 엔티티 치환**: EPUB 2 XHTML의 `&nbsp;`, `&mdash;` 등 일반 HTML 엔티티를 숫자 참조로 치환해 파싱 호환성을 확보했다. `META-INF/encryption.xml`에서는 IDPF/Adobe 글꼴 난독화(`.ttf`/`.otf`/`.woff`/`.woff2`)만 허용하고 본문 암호화는 `EncryptedContent`로 거부한다.

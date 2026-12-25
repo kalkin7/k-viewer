@@ -1,9 +1,17 @@
 //! Core domain models for k-viewer. Strictly independent of GPUI and OS APIs.
 
+pub mod search;
+pub mod text_cleanup;
+
+pub use search::{SearchHit, SearchSectionInput, search_section_chunked, search_sections};
+pub use text_cleanup::{CleanedTextView, TextSpanMap, build_cleaned_text};
+
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EXTRACT_VERSION: u32 = 1;
@@ -149,6 +157,67 @@ impl NavHistory {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+}
+
+/// Generation guard preventing stale async search/load results from polluting the active view (T07).
+#[derive(Debug, Clone)]
+pub struct AsyncGenerationGuard {
+    session_id: Arc<AtomicU64>,
+    query_id: Arc<AtomicU64>,
+}
+
+impl Default for AsyncGenerationGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncGenerationGuard {
+    pub fn new() -> Self {
+        Self {
+            session_id: Arc::new(AtomicU64::new(1)),
+            query_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Advance session ID and implicitly cancel any active search query.
+    pub fn next_session(&self) -> u64 {
+        self.query_id.fetch_add(1, AtomicOrdering::Release);
+        self.session_id.fetch_add(1, AtomicOrdering::Release) + 1
+    }
+
+    pub fn current_session(&self) -> u64 {
+        self.session_id.load(AtomicOrdering::Acquire)
+    }
+
+    /// Start a new search query bound to the current session.
+    pub fn next_query(&self) -> (u64, u64) {
+        let s = self.session_id.load(AtomicOrdering::Acquire);
+        let q = self.query_id.fetch_add(1, AtomicOrdering::Release) + 1;
+        (s, q)
+    }
+
+    pub fn cancel_query(&self) {
+        self.query_id.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    pub fn is_search_current(&self, expected_session: u64, expected_query: u64) -> bool {
+        self.session_id.load(AtomicOrdering::Acquire) == expected_session
+            && self.query_id.load(AtomicOrdering::Acquire) == expected_query
+    }
+
+    pub fn make_cancel_fn(
+        &self,
+        expected_session: u64,
+        expected_query: u64,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let s = Arc::clone(&self.session_id);
+        let q = Arc::clone(&self.query_id);
+        move || {
+            s.load(AtomicOrdering::Acquire) != expected_session
+                || q.load(AtomicOrdering::Acquire) != expected_query
+        }
     }
 }
 

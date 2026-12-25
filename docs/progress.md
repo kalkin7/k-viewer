@@ -1,5 +1,39 @@
 # k-viewer 진행 기록
 
+## M4 독서 도구 (완료 · 2026-12-26)
+
+### 완료한 항목
+- `crates/reader-core`:
+  - `search.rs`: 순수 Rust 한글 자모 NFD→NFC 조합 + 영문 소문자 정규화, 정확한 원문 UTF-8 역매핑, 겹치는 청크 기반 다중 섹션 검색(시작 위치 중복 제거), 취소 콜백 지원 (`T08` 단위 테스트 3개)
+  - `text_cleanup.rs`: `R03-3` 연속 빈 줄 정리·강제 개행 연결(명시적 회차 제목·구분선·들여쓰기·대사 시작·문장 종결 보호) 및 양방향 UTF-8 오프셋 매핑(`CleanedTextView`, 숨겨진 위치는 다음 표시 글자로 스냅) (단위 테스트 2개)
+  - `AsyncGenerationGuard`(`session_id`/`query_id` 원자적 세대 가드 및 `make_cancel_fn`) 추가
+- `crates/store`:
+  - `history.rs` / `lib.rs`: `BookmarkRecord` CRUD(`list_bookmarks`, `find_bookmark_at`, `add_bookmark` 중복 방지, `delete_bookmark` 되돌리기용 반환, `restore_bookmark`), 재실행 영속성 `T04` 테스트 추가
+- `crates/layout`: `t04_bookmark_anchor_survives_font_resize_width_and_mode_switches` 추가(18px→28px, 폭 360→760, 한 쪽·두 쪽·스크롤 전환 시 책갈피 문장 유지 검증)
+- `apps/k-viewer`:
+  - `assets/icons/search.svg`, `bookmark.svg` 추가 및 `EmbeddedAssets` 임베딩(총 19종)
+  - `search_input.rs`: GPUI `EntityInputHandler` + `ElementInputHandler` 기반 한글 IME 조합 안전 입력창(`marked_range` 조합 중 Enter 검색 제출 차단, 포커스 중 모든 키 `stop_propagation()`으로 본문 단축키 누출 차단, `T08` 테스트)
+  - `canvas.rs`: 검색 일치/현재 일치 하이라이트 사각형(`match_bg`/`active_match_bg`, `LayoutKey` 비포함으로 비재배치 보장)
+  - `panels.rs` & `main.rs`: 좌측 `책갈피`(생성 날짜 KST `YYYY-MM-DD`, 발췌, 삭제 즉시 되돌리기)·`검색`(100건 단위 `더 보기`, 이전/다음/취소), 상단 검색·책갈피 아이콘, 백그라운드 비동기 검색 + `AsyncGenerationGuard` 취소(`Esc` 시 원래 위치 복귀, 결과 선택 시 확정), `F3`/`Shift+F3`/`Ctrl+B`/`F2`/`Shift+F2`, 우측 설정 `TXT 문단 정리`(빈 줄·강제 개행·원문 보기 토글), 열기 실패 배너(`다시 시도`·`다른 파일 열기`), 100ms 리사이즈 디바운스 추적
+  - `T07`·`T10` 통합 테스트 추가(책 전환 시 이전 검색 취소/격리, 인코딩·정리·검색·책갈피 전후 원본 BLAKE3 불변)
+
+### 실행한 명령과 결과
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **47개** 테스트 통과: `reader-core` 14, `layout` 12, `formats` 10, `store` 6, `k-viewer` 5)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`18.24 MiB`**)
+- `k-viewer.exe --m2-verify` (`tests\fixtures\한글 소설.txt`) → 통과 (`0`, `startup_to_first_body_ms=265.63 ms`, `WallMs=336.0 ms`, `layout_revisions=1`)
+- `k-viewer.exe --m2-verify` (빈 시작 상태 메모리 기준) → 통과 (`0`, `startup_to_first_body_ms=290.96 ms`, `PeakWS=54.23 MiB`, `PeakPriv=99.04 MiB`)
+
+### 미확인·수동 확인 필요 항목
+- Windows 한글 IME(Microsoft IME) 실사용으로 `검색` 입력창 조합 중 Space·방향키·Enter·Esc 동작과 `F3`/`Shift+F3` 강조 이동 수동 확인
+- 실제 장편 TXT에서 `강제 개행 연결`·`연속 빈 줄 정리`·`원문 보기` 전환 체감 확인
+
+### 다음 한 가지 작업
+- **M5 한국어 편의 기능**: `R06` TXT 회차 자동 인식(6종 긍정/3종 부정 테스트 `T12`), ZIP 내부 TXT 자연 정렬·선택·BookKey 격리 읽기(`T13`, `T06` 보안 한도 재사용).
+
+---
+
 ## M3 EPUB 2·3 (완료 · 2026-12-26)
 
 ### 완료한 항목

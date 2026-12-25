@@ -1,12 +1,13 @@
-//! k-viewer M3: Single-instance tabbed Korean novel reader supporting TXT & DRM-free EPUB 2/3,
+//! k-viewer M4: Single-instance tabbed Korean novel reader supporting TXT & DRM-free EPUB 2/3,
 //! Single/Spread/Scroll layout, Overlay panels, JSON settings, SQLite history, drag-copy,
-//! footnote round-trips, illustrations (32 MiB BGRA cache), focus mode, and seek bar.
+//! footnote round-trips, illustrations, Hangul IME-safe search, bookmarks, TXT cleanup, and recovery.
 
 mod assets;
 mod canvas;
 mod image_cache;
 mod ipc;
 mod panels;
+mod search_input;
 
 use assets::{IconName, SimpleTooltip, render_icon};
 use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
@@ -24,16 +25,19 @@ use layout::{
     find_last_rich_page_start, layout_one_page, layout_rich_page, layout_spread_page,
 };
 use reader_core::{
-    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, NavHistory, RichSection, SectionId,
-    Settings, SettingsSlot, ThemeColors, ThemePreset, ViewMode, WindowState, parse_hex_color,
-    resolve_anchor_in_text,
+    Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyMap, MouseZoneAction,
+    NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings, SettingsSlot,
+    ThemeColors, ThemePreset, ViewMode, WindowState, build_cleaned_text, parse_hex_color,
+    resolve_anchor_in_text, search_sections,
 };
+use search_input::SearchInput;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use store::{
-    FolderEntry, HistoryStore, RecentFile, RecentFolder, compute_blake3, file_meta,
+    BookmarkRecord, FolderEntry, HistoryStore, RecentFile, RecentFolder, compute_blake3, file_meta,
     list_folder_entries, load_settings_detailed, load_window_state, reset_settings_only,
     resolve_data_dir, save_settings_checked, save_window_state,
 };
@@ -179,6 +183,8 @@ pub enum LeftPanelTab {
     Folder,
     Recent,
     Toc,
+    Bookmarks,
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +197,9 @@ pub enum SettingsTab {
 pub enum BookContent {
     Txt {
         encoding: TextEncoding,
-        text: Arc<str>,
+        base_text: Arc<str>,
+        cleaned: Option<Arc<CleanedTextView>>,
+        cleanup_flags: (bool, bool),
         encoding_warning: bool,
     },
     Epub {
@@ -236,9 +244,10 @@ impl BookTab {
         }
     }
 
+    /// Original source-stable text (before TXT display cleanup).
     pub fn current_text(&self) -> &str {
         match &self.content {
-            BookContent::Txt { text, .. } => text,
+            BookContent::Txt { base_text, .. } => base_text,
             BookContent::Epub {
                 book,
                 current_spine,
@@ -248,6 +257,83 @@ impl BookTab {
                 .map(|s| s.text.as_str())
                 .unwrap_or(""),
         }
+    }
+
+    pub fn display_text(&self, raw_preview: bool) -> &str {
+        match &self.content {
+            BookContent::Txt {
+                base_text, cleaned, ..
+            } => {
+                if raw_preview {
+                    base_text
+                } else if let Some(cv) = cleaned {
+                    &cv.display_text
+                } else {
+                    base_text
+                }
+            }
+            BookContent::Epub { .. } => self.current_text(),
+        }
+    }
+
+    pub fn display_to_orig(&self, display_off: usize, raw_preview: bool) -> usize {
+        match &self.content {
+            BookContent::Txt { cleaned, .. } if !raw_preview => cleaned
+                .as_ref()
+                .map(|c| c.display_to_orig(display_off))
+                .unwrap_or(display_off),
+            _ => display_off.min(self.current_text().len()),
+        }
+    }
+
+    pub fn orig_to_display(&self, orig_off: usize, raw_preview: bool) -> usize {
+        match &self.content {
+            BookContent::Txt { cleaned, .. } if !raw_preview => cleaned
+                .as_ref()
+                .map(|c| c.orig_to_display(orig_off))
+                .unwrap_or(orig_off),
+            _ => orig_off.min(self.current_text().len()),
+        }
+    }
+
+    pub fn orig_range_to_display(&self, range: Range<usize>, raw_preview: bool) -> Range<usize> {
+        match &self.content {
+            BookContent::Txt { cleaned, .. } if !raw_preview => cleaned
+                .as_ref()
+                .map(|c| c.orig_range_to_display(range.clone()))
+                .unwrap_or(range),
+            _ => range,
+        }
+    }
+
+    pub fn rebuild_txt_cleanup(
+        &mut self,
+        collapse_blank: bool,
+        join_wrapped: bool,
+        raw_preview: bool,
+    ) {
+        let orig_off = self.display_to_orig(self.history.current_start(), raw_preview);
+        if let BookContent::Txt {
+            base_text,
+            cleaned,
+            cleanup_flags,
+            ..
+        } = &mut self.content
+        {
+            if collapse_blank || join_wrapped {
+                *cleaned = Some(Arc::new(build_cleaned_text(
+                    base_text,
+                    collapse_blank,
+                    join_wrapped,
+                )));
+            } else {
+                *cleaned = None;
+            }
+            *cleanup_flags = (collapse_blank, join_wrapped);
+        }
+        let disp_off = self.orig_to_display(orig_off, raw_preview);
+        self.history.reset_to_offset(disp_off);
+        self.selection = None;
     }
 
     pub fn current_rich_section(&self) -> Option<&RichSection> {
@@ -284,9 +370,16 @@ impl BookTab {
         }
     }
 
-    pub fn overall_progress_bytes(&self, section_end_offset: usize) -> (usize, usize) {
+    pub fn overall_progress_bytes(
+        &self,
+        section_end_offset: usize,
+        raw_preview: bool,
+    ) -> (usize, usize) {
         match &self.content {
-            BookContent::Txt { text, .. } => (section_end_offset, text.len()),
+            BookContent::Txt { base_text, .. } => (
+                self.display_to_orig(section_end_offset, raw_preview),
+                base_text.len(),
+            ),
             BookContent::Epub {
                 book,
                 current_spine,
@@ -314,6 +407,27 @@ impl BookTab {
                 book,
                 current_spine,
             } => book.next_linear_spine(*current_spine).is_none(),
+        }
+    }
+
+    pub fn search_inputs(&self) -> Vec<SearchSectionInput> {
+        match &self.content {
+            BookContent::Txt { base_text, .. } => vec![SearchSectionInput {
+                section_id: SectionId::txt_main(),
+                section_index: 0,
+                title: self.title.clone(),
+                text: base_text.to_string(),
+            }],
+            BookContent::Epub { book, .. } => book
+                .sections
+                .iter()
+                .map(|s| SearchSectionInput {
+                    section_id: s.id.clone(),
+                    section_index: s.spine_index,
+                    title: s.title.clone(),
+                    text: s.text.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -349,6 +463,21 @@ pub struct KViewerApp {
     pub error_banner: Option<String>,
     pub layout_state: Arc<Mutex<SharedLayoutState>>,
     pub image_cache: Arc<Mutex<ImageLruCache>>,
+    pub async_guard: AsyncGenerationGuard,
+    pub search_input: Entity<SearchInput>,
+    pub search_query: String,
+    pub search_in_progress: bool,
+    pub search_results: Vec<SearchHit>,
+    pub search_active_idx: Option<usize>,
+    pub search_display_limit: usize,
+    pub search_origin_anchor: Option<Anchor>,
+    pub search_confirmed: bool,
+    pub bookmarks: Vec<BookmarkRecord>,
+    pub last_deleted_bookmark: Option<BookmarkRecord>,
+    pub txt_raw_preview: bool,
+    pub last_failed_path: Option<PathBuf>,
+    last_viewport_size: (f32, f32),
+    pending_resize_at: Option<Instant>,
     drag_start: Option<(Point<Pixels>, Option<usize>)>,
     focus_show_top: bool,
     focus_show_bottom: bool,
@@ -387,8 +516,10 @@ impl Focusable for KViewerApp {
 }
 
 impl KViewerApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         focus_handle: FocusHandle,
+        search_input: Entity<SearchInput>,
         initial_path: Option<PathBuf>,
         ipc_pipe_name: String,
         ipc_guard: Option<ipc::SingleInstanceGuard>,
@@ -460,6 +591,21 @@ impl KViewerApp {
             error_banner: None,
             layout_state: Arc::new(Mutex::new(SharedLayoutState::new())),
             image_cache: Arc::new(Mutex::new(ImageLruCache::new(DEFAULT_IMAGE_CACHE_BYTES))),
+            async_guard: AsyncGenerationGuard::new(),
+            search_input,
+            search_query: String::new(),
+            search_in_progress: false,
+            search_results: Vec::new(),
+            search_active_idx: None,
+            search_display_limit: 100,
+            search_origin_anchor: None,
+            search_confirmed: false,
+            bookmarks: Vec::new(),
+            last_deleted_bookmark: None,
+            txt_raw_preview: false,
+            last_failed_path: None,
+            last_viewport_size: (0.0, 0.0),
+            pending_resize_at: None,
             drag_start: None,
             focus_show_top: false,
             focus_show_bottom: false,
@@ -561,11 +707,13 @@ impl KViewerApp {
             let book = match load_epub(&canonical) {
                 Ok(b) => Arc::new(b),
                 Err(err) => {
+                    self.last_failed_path = Some(path.to_path_buf());
                     self.error_banner = Some(format!("'{file_name_fallback}' 열기 실패: {err}"));
                     return;
                 }
             };
             self.save_active_progress_now();
+            self.reset_search_for_session_change();
             let raw_len = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
             let (size, mtime) = file_meta(&canonical).unwrap_or((raw_len as i64, 0));
             let path_str = canonical.to_string_lossy().into_owned();
@@ -609,42 +757,61 @@ impl KViewerApp {
             self.tabs.push(tab);
             self.active_tab = self.tabs.len() - 1;
             self.error_banner = None;
+            self.last_failed_path = None;
             if let Ok(mut st) = self.layout_state.lock() {
                 st.columns.clear();
             }
             if raw_len <= 16 * 1024 * 1024 {
                 self.finalize_book_hash(&canonical, size, mtime, doc_id);
             }
+            self.refresh_bookmarks();
             return;
         }
 
         let doc = match load_txt(path, override_enc) {
             Ok(d) => d,
             Err(err) => {
+                self.last_failed_path = Some(path.to_path_buf());
                 self.error_banner = Some(format!("'{file_name_fallback}' 열기 실패: {err}"));
                 return;
             }
         };
 
         self.save_active_progress_now();
+        self.reset_search_for_session_change();
         let path_str = canonical.to_string_lossy().into_owned();
         let (size, mtime) = file_meta(&canonical).unwrap_or((doc.raw_len as i64, 0));
 
         // Fast candidate progress lookup before background BLAKE3 completes.
         let mut book_id = None;
-        let mut initial_offset = 0usize;
+        let mut initial_orig_offset = 0usize;
         if let Some(db) = &self.history_db
             && let Some(bid) = db.lookup_by_path(&path_str, size, mtime)
         {
             book_id = Some(bid);
             if let Ok(Some(prog)) = db.load_progress(bid) {
                 let (off, _) = resolve_anchor_in_text(&doc.text, &prog.anchor);
-                initial_offset = off;
+                initial_orig_offset = off;
             }
         }
 
+        let collapse = self.settings.text.collapse_blank_lines;
+        let join_wrap = self.settings.text.join_wrapped_lines;
+        let cleaned = if collapse || join_wrap {
+            Some(Arc::new(build_cleaned_text(&doc.text, collapse, join_wrap)))
+        } else {
+            None
+        };
+        let initial_disp_offset = if let Some(cv) = &cleaned
+            && !self.txt_raw_preview
+        {
+            cv.orig_to_display(initial_orig_offset)
+        } else {
+            initial_orig_offset
+        };
+
         let mut history = PageHistory::new();
-        history.reset_to_offset(initial_offset);
+        history.reset_to_offset(initial_disp_offset);
 
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
@@ -655,7 +822,9 @@ impl KViewerApp {
             title: doc.title,
             content: BookContent::Txt {
                 encoding: doc.encoding,
-                text: doc.text,
+                base_text: doc.text,
+                cleaned,
+                cleanup_flags: (collapse, join_wrap),
                 encoding_warning,
             },
             raw_len: doc.raw_len,
@@ -668,10 +837,14 @@ impl KViewerApp {
         };
 
         if override_enc.is_some() && !self.tabs.is_empty() {
-            let keep = self.tabs[self.active_tab].history.current_start();
+            let keep_orig = self.tabs[self.active_tab].display_to_orig(
+                self.tabs[self.active_tab].history.current_start(),
+                self.txt_raw_preview,
+            );
             let mut t = tab;
-            let len = t.current_text().len();
-            t.history.reset_to_offset(keep.min(len));
+            let disp = t.orig_to_display(keep_orig, self.txt_raw_preview);
+            let len = t.display_text(self.txt_raw_preview).len();
+            t.history.reset_to_offset(disp.min(len));
             self.tabs[self.active_tab] = t;
         } else {
             self.tabs.push(tab);
@@ -679,6 +852,7 @@ impl KViewerApp {
         }
 
         self.error_banner = None;
+        self.last_failed_path = None;
         if let Ok(mut st) = self.layout_state.lock() {
             st.columns.clear();
         }
@@ -686,6 +860,7 @@ impl KViewerApp {
         if doc_raw_len_ok(self.tabs[self.active_tab].raw_len) {
             self.finalize_book_hash(&canonical, size, mtime, doc_id);
         }
+        self.refresh_bookmarks();
     }
 
     fn finalize_book_hash(&mut self, path: &Path, size: i64, mtime: i64, doc_id: u64) {
@@ -721,7 +896,8 @@ impl KViewerApp {
                 let (off, _) =
                     resolve_anchor_in_text(self.tabs[tab_idx].current_text(), &prog.anchor);
                 if off > 0 {
-                    self.tabs[tab_idx].history.reset_to_offset(off);
+                    let disp = self.tabs[tab_idx].orig_to_display(off, self.txt_raw_preview);
+                    self.tabs[tab_idx].history.reset_to_offset(disp);
                 }
             } else {
                 let _ = db.commit_pending(&sess, bid, cur_offset as i64);
@@ -735,13 +911,13 @@ impl KViewerApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let offset = tab.history.current_start();
-        let anchor = Anchor::from_text(tab.current_section_id(), tab.current_text(), offset);
+        let orig_offset = tab.display_to_orig(tab.history.current_start(), self.txt_raw_preview);
+        let anchor = Anchor::from_text(tab.current_section_id(), tab.current_text(), orig_offset);
         let Some(db) = &self.history_db else {
             return;
         };
         if let Some(bid) = tab.book_id {
-            let _ = db.save_progress(bid, &anchor, offset as i64);
+            let _ = db.save_progress(bid, &anchor, orig_offset as i64);
         } else {
             let (size, mtime) = file_meta(&tab.path).unwrap_or((tab.raw_len as i64, 0));
             let _ = db.save_pending(
@@ -752,6 +928,343 @@ impl KViewerApp {
                 &anchor,
             );
         }
+    }
+
+    fn reset_search_for_session_change(&mut self) {
+        self.async_guard.next_session();
+        self.search_in_progress = false;
+        self.search_results.clear();
+        self.search_active_idx = None;
+        self.search_display_limit = 100;
+        self.search_origin_anchor = None;
+        self.search_confirmed = false;
+    }
+
+    pub fn refresh_bookmarks(&mut self) {
+        let Some(bid) = self.active_tab_ref().and_then(|t| t.book_id) else {
+            self.bookmarks.clear();
+            return;
+        };
+        if let Some(db) = &self.history_db {
+            self.bookmarks = db.list_bookmarks(bid).unwrap_or_default();
+        } else {
+            self.bookmarks.clear();
+        }
+    }
+
+    pub fn ensure_active_book_id(&mut self) -> Option<i64> {
+        if let Some(bid) = self.active_tab_ref().and_then(|t| t.book_id) {
+            return Some(bid);
+        }
+        let (path, raw_len, doc_id) = {
+            let tab = self.active_tab_ref()?;
+            (tab.path.clone(), tab.raw_len, tab.doc_id)
+        };
+        let (size, mtime) = file_meta(&path).unwrap_or((raw_len as i64, 0));
+        self.finalize_book_hash(&path, size, mtime, doc_id);
+        self.active_tab_ref().and_then(|t| t.book_id)
+    }
+
+    pub fn toggle_bookmark_here(&mut self) {
+        let Some(bid) = self.ensure_active_book_id() else {
+            self.status_banner = Some("책갈피를 저장할 수 없습니다 (기록 DB 확인 필요).".into());
+            return;
+        };
+        let Some(tab) = self.active_tab_ref() else {
+            return;
+        };
+        let orig_offset = tab.display_to_orig(tab.history.current_start(), self.txt_raw_preview);
+        let section_id = tab.current_section_id();
+        let text = tab.current_text();
+        let anchor = Anchor::from_text(section_id.clone(), text, orig_offset);
+        let excerpt: String = text[orig_offset.min(text.len())..]
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .replace(['\r', '\n', '\u{FFFC}'], " ")
+            .trim()
+            .to_string();
+
+        if let Some(db) = &self.history_db {
+            if let Ok(Some(existing)) =
+                db.find_bookmark_at(bid, &section_id, anchor.utf8_byte_offset)
+            {
+                if let Ok(deleted) = db.delete_bookmark(existing.id) {
+                    self.last_deleted_bookmark = deleted;
+                }
+                self.refresh_bookmarks();
+                self.status_banner = Some("책갈피를 삭제했습니다.".into());
+            } else {
+                let _ = db.add_bookmark(bid, &anchor, &excerpt);
+                self.refresh_bookmarks();
+                self.status_banner = Some("현재 위치에 책갈피를 추가했습니다.".into());
+            }
+        }
+    }
+
+    pub fn delete_bookmark_by_id(&mut self, id: i64) {
+        if let Some(db) = &self.history_db
+            && let Ok(Some(deleted)) = db.delete_bookmark(id)
+        {
+            self.last_deleted_bookmark = Some(deleted);
+            self.refresh_bookmarks();
+            self.status_banner = Some("책갈피를 삭제했습니다 (되돌리기 가능).".into());
+        }
+    }
+
+    pub fn undo_delete_bookmark(&mut self) {
+        if let Some(rec) = self.last_deleted_bookmark.take()
+            && let Some(db) = &self.history_db
+        {
+            let _ = db.restore_bookmark(&rec);
+            self.refresh_bookmarks();
+            self.status_banner = Some("삭제한 책갈피를 복원했습니다.".into());
+        }
+    }
+
+    pub fn jump_to_anchor(&mut self, anchor: &Anchor, push_history: bool) {
+        let raw_preview = self.txt_raw_preview;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if push_history {
+            let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+            let cur_anchor =
+                Anchor::from_text(tab.current_section_id(), tab.current_text(), cur_orig);
+            tab.nav_history.push(cur_anchor);
+        }
+        if let BookContent::Epub {
+            book,
+            current_spine,
+        } = &mut tab.content
+            && let Some(sp) = book.find_spine_by_section_id(&anchor.section_id)
+        {
+            *current_spine = sp;
+        }
+        let (orig_off, _) = resolve_anchor_in_text(tab.current_text(), anchor);
+        let disp_off = tab.orig_to_display(orig_off, raw_preview);
+        tab.history.reset_to_offset(disp_off);
+        tab.scroll_pixel_offset = 0.0;
+        tab.selection = None;
+        self.mark_progress_dirty();
+    }
+
+    pub fn cycle_bookmark(&mut self, forward: bool) {
+        if self.bookmarks.is_empty() {
+            self.status_banner = Some("저장된 책갈피가 없습니다.".into());
+            return;
+        }
+        let cur_pos = self
+            .active_tab_ref()
+            .map(|t| {
+                (
+                    t.current_section_index(),
+                    t.display_to_orig(t.history.current_start(), self.txt_raw_preview),
+                )
+            })
+            .unwrap_or((0, 0));
+
+        let mut sorted = self.bookmarks.clone();
+        sorted.sort_by_key(|b| {
+            let sec_idx = self
+                .active_tab_ref()
+                .and_then(|t| match &t.content {
+                    BookContent::Txt { .. } => Some(0),
+                    BookContent::Epub { book, .. } => {
+                        book.find_spine_by_section_id(&b.anchor.section_id)
+                    }
+                })
+                .unwrap_or(0);
+            (sec_idx, b.anchor.utf8_byte_offset)
+        });
+        let keys: Vec<(usize, usize)> = sorted
+            .iter()
+            .map(|b| {
+                let sec_idx = self
+                    .active_tab_ref()
+                    .and_then(|t| match &t.content {
+                        BookContent::Txt { .. } => Some(0),
+                        BookContent::Epub { book, .. } => {
+                            book.find_spine_by_section_id(&b.anchor.section_id)
+                        }
+                    })
+                    .unwrap_or(0);
+                (sec_idx, b.anchor.utf8_byte_offset)
+            })
+            .collect();
+
+        let target = if forward {
+            keys.iter().position(|&k| k > cur_pos).unwrap_or(0)
+        } else {
+            keys.iter()
+                .rposition(|&k| k < cur_pos)
+                .unwrap_or(sorted.len() - 1)
+        };
+        let anchor = sorted[target].anchor.clone();
+        self.jump_to_anchor(&anchor, true);
+    }
+
+    pub fn open_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_origin_anchor.is_none()
+            && let Some(tab) = self.active_tab_ref()
+        {
+            let orig = tab.display_to_orig(tab.history.current_start(), self.txt_raw_preview);
+            self.search_origin_anchor = Some(Anchor::from_text(
+                tab.current_section_id(),
+                tab.current_text(),
+                orig,
+            ));
+        }
+        self.search_confirmed = false;
+        self.left_tab = LeftPanelTab::Search;
+        self.left_panel_open = true;
+        let si = self.search_input.clone();
+        si.update(cx, |input, cx| {
+            input.focus(window, cx);
+            cx.notify();
+        });
+    }
+
+    pub fn cancel_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.async_guard.cancel_query();
+        self.search_in_progress = false;
+        if !self.search_confirmed
+            && let Some(origin) = self.search_origin_anchor.take()
+        {
+            self.jump_to_anchor(&origin, false);
+        } else {
+            self.search_origin_anchor = None;
+        }
+        self.search_results.clear();
+        self.search_active_idx = None;
+        self.left_panel_open = false;
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_string();
+        self.search_query = trimmed.clone();
+        self.search_display_limit = 100;
+        self.search_confirmed = false;
+        if trimmed.is_empty() {
+            self.async_guard.cancel_query();
+            self.search_in_progress = false;
+            self.search_results.clear();
+            self.search_active_idx = None;
+            return;
+        }
+        let raw_preview = self.txt_raw_preview;
+        let (doc_id, inputs, origin_candidate) = {
+            let Some(tab) = self.active_tab_ref() else {
+                return;
+            };
+            let orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+            (
+                tab.doc_id,
+                tab.search_inputs(),
+                Anchor::from_text(tab.current_section_id(), tab.current_text(), orig),
+            )
+        };
+        if self.search_origin_anchor.is_none() {
+            self.search_origin_anchor = Some(origin_candidate);
+        }
+        let (sess, qid) = self.async_guard.next_query();
+        let cancel_fn = self.async_guard.make_cancel_fn(sess, qid);
+        self.search_in_progress = true;
+        self.search_results.clear();
+        self.search_active_idx = None;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { search_sections(&inputs, &trimmed, 32 * 1024, &cancel_fn) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.async_guard.is_search_current(sess, qid)
+                    || app.active_tab_ref().map(|t| t.doc_id) != Some(doc_id)
+                {
+                    return;
+                }
+                app.search_in_progress = false;
+                if let Some(hits) = res {
+                    let count = hits.len();
+                    app.search_results = hits;
+                    if count > 0 {
+                        app.jump_to_search_hit(0, false);
+                        app.status_banner = None;
+                    } else {
+                        app.search_active_idx = None;
+                        app.status_banner = Some("검색 결과가 없습니다.".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn jump_to_search_hit(&mut self, idx: usize, confirm: bool) {
+        let Some(hit) = self.search_results.get(idx).cloned() else {
+            return;
+        };
+        self.search_active_idx = Some(idx);
+        if confirm {
+            self.search_confirmed = true;
+            self.search_origin_anchor = None;
+        }
+        let raw_preview = self.txt_raw_preview;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if let BookContent::Epub {
+            book,
+            current_spine,
+        } = &mut tab.content
+            && let Some(sp) = book.find_spine_by_section_id(&hit.section_id)
+        {
+            *current_spine = sp;
+        }
+        let disp_off = tab.orig_to_display(hit.byte_range.start, raw_preview);
+        tab.history.reset_to_offset(disp_off);
+        tab.scroll_pixel_offset = 0.0;
+        tab.selection = None;
+        self.mark_progress_dirty();
+    }
+
+    pub fn cycle_search_hit(&mut self, forward: bool) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        let len = self.search_results.len();
+        let next = match self.search_active_idx {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None => 0,
+        };
+        self.jump_to_search_hit(next, true);
+    }
+
+    pub fn apply_txt_cleanup_settings(&mut self) {
+        let collapse = self.settings.text.collapse_blank_lines;
+        let join = self.settings.text.join_wrapped_lines;
+        let raw_preview = self.txt_raw_preview;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.rebuild_txt_cleanup(collapse, join, raw_preview);
+        }
+        self.persist_settings_now();
+    }
+
+    pub fn toggle_txt_raw_preview(&mut self) {
+        let new_raw = !self.txt_raw_preview;
+        let old_raw = self.txt_raw_preview;
+        self.txt_raw_preview = new_raw;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let orig = tab.display_to_orig(tab.history.current_start(), old_raw);
+        let disp = tab.orig_to_display(orig, new_raw);
+        tab.history.reset_to_offset(disp);
+        tab.selection = None;
     }
 
     fn save_window_state_now(&self, window: &Window) {
@@ -808,7 +1321,9 @@ impl KViewerApp {
             return;
         }
         self.save_active_progress_now();
+        self.reset_search_for_session_change();
         self.active_tab = idx;
+        self.refresh_bookmarks();
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -817,6 +1332,7 @@ impl KViewerApp {
         }
         if idx == self.active_tab {
             self.save_active_progress_now();
+            self.reset_search_for_session_change();
         }
         let removed = self.tabs.remove(idx);
         if let Ok(mut cache) = self.image_cache.lock() {
@@ -825,9 +1341,11 @@ impl KViewerApp {
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.left_panel_open = false;
+            self.bookmarks.clear();
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.refresh_bookmarks();
     }
 
     pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
@@ -1223,7 +1741,7 @@ impl KViewerApp {
         let Some(range) = tab.selection.clone() else {
             return;
         };
-        let raw = extract_selected_text(tab.current_text(), range);
+        let raw = extract_selected_text(tab.display_text(self.txt_raw_preview), range);
         let text: String = raw.chars().filter(|&c| c != '\u{FFFC}').collect();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1345,7 +1863,16 @@ impl KViewerApp {
                         color,
                     };
                     match &mut tab.content {
-                        BookContent::Txt { text, .. } => {
+                        BookContent::Txt {
+                            base_text, cleaned, ..
+                        } => {
+                            let text: &str = if self.txt_raw_preview {
+                                base_text
+                            } else if let Some(cv) = cleaned {
+                                &cv.display_text
+                            } else {
+                                base_text
+                            };
                             let last_start = find_last_page_start(text, page_h, &params, &mut m);
                             tab.history.reset_to_offset(last_start);
                         }
@@ -1401,12 +1928,20 @@ impl KViewerApp {
                 self.left_tab = LeftPanelTab::Toc;
                 self.left_panel_open = !self.left_panel_open;
             }
+            Action::Find => self.open_search_panel(window, cx),
+            Action::FindNext => self.cycle_search_hit(true),
+            Action::FindPrev => self.cycle_search_hit(false),
+            Action::ToggleBookmark => self.toggle_bookmark_here(),
+            Action::NextBookmark => self.cycle_bookmark(true),
+            Action::PrevBookmark => self.cycle_bookmark(false),
             Action::ToggleFocus => self.toggle_focus_mode(),
             Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools, window),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Cancel => {
                 if self.settings_open {
                     self.close_settings(window);
+                } else if self.left_panel_open && self.left_tab == LeftPanelTab::Search {
+                    self.cancel_search(window, cx);
                 } else if self.left_panel_open {
                     self.left_panel_open = false;
                 } else if self.error_banner.is_some() || self.status_banner.is_some() {
@@ -1416,11 +1951,14 @@ impl KViewerApp {
                     window.toggle_fullscreen();
                 }
             }
-            _ => {}
         }
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Never intercept reader shortcuts while IME search input is focused (T08).
+        if self.search_input.read(cx).is_focused(window) {
+            return;
+        }
         let ks = &ev.keystroke;
         if let Some(action) = self.keymap.resolve(
             ks.modifiers.control,
@@ -1522,11 +2060,21 @@ impl KViewerApp {
 
     fn seek_to_ratio(&mut self, ratio: f32) {
         let ratio = ratio.clamp(0.0, 1.0);
-        let Some(tab) = self.active_tab_mut() else {
+        let raw_preview = self.txt_raw_preview;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
         match &mut tab.content {
-            BookContent::Txt { text, .. } => {
+            BookContent::Txt {
+                base_text, cleaned, ..
+            } => {
+                let text: &str = if raw_preview {
+                    base_text
+                } else if let Some(cv) = cleaned {
+                    &cv.display_text
+                } else {
+                    base_text
+                };
                 if text.is_empty() {
                     return;
                 }
@@ -1607,7 +2155,16 @@ impl KViewerApp {
                 color,
             };
             match &tab.content {
-                BookContent::Txt { text, .. } => {
+                BookContent::Txt {
+                    base_text, cleaned, ..
+                } => {
+                    let text: &str = if self.txt_raw_preview {
+                        base_text
+                    } else if let Some(cv) = cleaned {
+                        &cv.display_text
+                    } else {
+                        base_text
+                    };
                     let s1 = layout_one_page(text, 0, page_h, &params, &mut m);
                     let sp = layout_spread_page(text, 0, page_h, &params, &mut m);
                     (
@@ -1982,6 +2539,20 @@ impl Render for KViewerApp {
             self.ensure_font_resolved(window);
         }
         self.stage_width = window.viewport_size().width.as_f32().max(1.0);
+        let cur_vp = (
+            window.viewport_size().width.as_f32(),
+            window.viewport_size().height.as_f32(),
+        );
+        if (cur_vp.0 - self.last_viewport_size.0).abs() > 1.0
+            || (cur_vp.1 - self.last_viewport_size.1).abs() > 1.0
+        {
+            self.last_viewport_size = cur_vp;
+            self.pending_resize_at = Some(Instant::now());
+        } else if let Some(at) = self.pending_resize_at
+            && at.elapsed() >= Duration::from_millis(100)
+        {
+            self.pending_resize_at = None;
+        }
 
         // Flush debounced progress saves (500ms after last navigation).
         if let Some(at) = self.dirty_progress_at
@@ -2033,7 +2604,7 @@ impl Render for KViewerApp {
             .unwrap_or((0, true, false));
         let (prog_cur, prog_total) = self
             .active_tab_ref()
-            .map(|t| t.overall_progress_bytes(end_offset))
+            .map(|t| t.overall_progress_bytes(end_offset, self.txt_raw_preview))
             .unwrap_or((0, 0));
         let reached_eof = self
             .active_tab_ref()
@@ -2124,6 +2695,36 @@ impl Render for KViewerApp {
                                 t.left_panel_open = false;
                             } else {
                                 t.left_tab = LeftPanelTab::Toc;
+                                t.left_panel_open = true;
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.icon_btn(
+                        "tb-search",
+                        IconName::Search,
+                        "본문 검색 · Ctrl+F",
+                        self.left_panel_open && self.left_tab == LeftPanelTab::Search,
+                        |t, w, cx| {
+                            if t.left_panel_open && t.left_tab == LeftPanelTab::Search {
+                                t.cancel_search(w, cx);
+                            } else {
+                                t.open_search_panel(w, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.icon_btn(
+                        "tb-bookmark",
+                        IconName::Bookmark,
+                        "책갈피 · Ctrl+B",
+                        self.left_panel_open && self.left_tab == LeftPanelTab::Bookmarks,
+                        |t, _, _| {
+                            t.refresh_bookmarks();
+                            if t.left_panel_open && t.left_tab == LeftPanelTab::Bookmarks {
+                                t.left_panel_open = false;
+                            } else {
+                                t.left_tab = LeftPanelTab::Bookmarks;
                                 t.left_panel_open = true;
                             }
                         },
@@ -2328,7 +2929,18 @@ impl Render for KViewerApp {
                 .into_any_element(),
             Some(tab) => {
                 let (canvas_text, rich_section, epub_book) = match &tab.content {
-                    BookContent::Txt { text, .. } => (Arc::clone(text), None, None),
+                    BookContent::Txt {
+                        base_text, cleaned, ..
+                    } => {
+                        let t: Arc<str> = if self.txt_raw_preview {
+                            Arc::clone(base_text)
+                        } else if let Some(cv) = cleaned {
+                            Arc::from(cv.display_text.as_str())
+                        } else {
+                            Arc::clone(base_text)
+                        };
+                        (t, None, None)
+                    }
                     BookContent::Epub {
                         book,
                         current_spine,
@@ -2341,6 +2953,21 @@ impl Render for KViewerApp {
                         (t, sec, Some(Arc::clone(book)))
                     }
                 };
+                let cur_sec_id = tab.current_section_id();
+                let mut search_matches = Vec::new();
+                let mut active_search_match = None;
+                for (i, hit) in self.search_results.iter().enumerate() {
+                    if hit.section_id == cur_sec_id {
+                        let disp_r =
+                            tab.orig_range_to_display(hit.byte_range.clone(), self.txt_raw_preview);
+                        if self.search_active_idx == Some(i) {
+                            active_search_match = Some(disp_r.clone());
+                        }
+                        search_matches.push(disp_r);
+                    }
+                }
+                let match_bg = hex_to_hsla(&colors.match_bg);
+                let active_match_bg = hex_to_hsla(&colors.active_match);
                 let link_color = hex_to_hsla(&colors.link);
                 let canvas = ReadingCanvas {
                     doc_id: tab.doc_id,
@@ -2370,6 +2997,10 @@ impl Render for KViewerApp {
                     link_color,
                     selection_bg,
                     divider_color: line,
+                    match_bg,
+                    active_match_bg,
+                    search_matches,
+                    active_search_match,
                     selection: tab.selection.clone(),
                     state: Arc::clone(&self.layout_state),
                 };
@@ -2611,6 +3242,35 @@ impl Render for KViewerApp {
         }
 
         if let Some(err) = self.error_banner.clone() {
+            let retry_path = self.last_failed_path.clone();
+            let mut actions = div().flex().items_center().gap_1();
+            if let Some(rp) = retry_path {
+                actions = actions.child(self.nav_btn(
+                    "err-retry",
+                    "다시 시도",
+                    false,
+                    move |t, _, _| t.open_or_focus_tab(&rp, None),
+                    cx,
+                ));
+            }
+            actions = actions
+                .child(self.nav_btn(
+                    "err-open-other",
+                    "다른 파일 열기",
+                    false,
+                    |t, _, cx| t.prompt_open_file(cx),
+                    cx,
+                ))
+                .child(self.nav_btn(
+                    "err-x",
+                    "닫기",
+                    false,
+                    |t, _, _| {
+                        t.error_banner = None;
+                        t.last_failed_path = None;
+                    },
+                    cx,
+                ));
             root = root.child(
                 div()
                     .w_full()
@@ -2621,17 +3281,29 @@ impl Render for KViewerApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .child(err)
-                    .child(self.nav_btn(
-                        "err-x",
-                        "닫기",
-                        false,
-                        |t, _, _| t.error_banner = None,
-                        cx,
-                    )),
+                    .child(actions),
             );
         } else if let Some(msg) = self.status_banner.clone() {
+            let mut right_row = div().flex().items_center().gap_1();
+            if self.last_deleted_bookmark.is_some() {
+                right_row = right_row.child(self.nav_btn(
+                    "st-undo-bm",
+                    "되돌리기",
+                    true,
+                    |t, _, _| t.undo_delete_bookmark(),
+                    cx,
+                ));
+            }
+            right_row = right_row.child(self.nav_btn(
+                "st-x",
+                "닫기",
+                false,
+                |t, _, _| t.status_banner = None,
+                cx,
+            ));
             root = root.child(
                 div()
                     .w_full()
@@ -2646,13 +3318,7 @@ impl Render for KViewerApp {
                     .text_xs()
                     .text_color(heading)
                     .child(msg)
-                    .child(self.nav_btn(
-                        "st-x",
-                        "닫기",
-                        false,
-                        |t, _, _| t.status_banner = None,
-                        cx,
-                    )),
+                    .child(right_row),
             );
         }
 
@@ -2761,9 +3427,39 @@ fn main() {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 let taken_guard = guard_slot.take();
-                let view: Entity<KViewerApp> = cx.new(|_| {
+                let view: Entity<KViewerApp> = cx.new(|cx| {
+                    let weak: gpui::WeakEntity<KViewerApp> = cx.weak_entity();
+                    let weak_cancel = weak.clone();
+                    let search_focus = cx.focus_handle();
+                    let def_colors = ThemeColors::paper();
+                    let search_input = cx.new(|_| {
+                        SearchInput::new(
+                            search_focus,
+                            hex_to_hsla(&def_colors.background),
+                            hex_to_hsla(&def_colors.text),
+                            hex_to_hsla(&def_colors.muted),
+                            theme_accent(ThemePreset::Paper),
+                            Hsla {
+                                a: 0.16,
+                                ..hex_to_hsla(&def_colors.text)
+                            },
+                            Rc::new(move |q, _w, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    app.start_search(q, cx);
+                                    cx.notify();
+                                });
+                            }),
+                            Rc::new(move |w, cx| {
+                                let _ = weak_cancel.update(cx, |app, cx| {
+                                    app.cancel_search(w, cx);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    });
                     KViewerApp::new(
                         focus,
+                        search_input,
                         initial_path,
                         pipe_name,
                         taken_guard,
@@ -2810,4 +3506,94 @@ fn main() {
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t07_stale_search_guard_and_cancellation() {
+        let guard = AsyncGenerationGuard::new();
+        let (sess_a, query_a) = guard.next_query();
+        let cancel_a = guard.make_cancel_fn(sess_a, query_a);
+        assert!(guard.is_search_current(sess_a, query_a));
+        assert!(!cancel_a());
+
+        // Switching to book B advances session_id and immediately cancels A's search.
+        let sess_b = guard.next_session();
+        assert_ne!(sess_a, sess_b);
+        assert!(cancel_a());
+        assert!(!guard.is_search_current(sess_a, query_a));
+
+        let (sess_b2, query_b) = guard.next_query();
+        assert_eq!(sess_b, sess_b2);
+        assert!(guard.is_search_current(sess_b2, query_b));
+        let cancel_b = guard.make_cancel_fn(sess_b2, query_b);
+        assert!(!cancel_b());
+
+        // Explicit cancel aborts query B.
+        guard.cancel_query();
+        assert!(cancel_b());
+        assert!(!guard.is_search_current(sess_b2, query_b));
+    }
+
+    #[test]
+    fn t10_read_only_invariant_across_encoding_cleanup_search_and_bookmark() {
+        let dir = std::env::temp_dir().join(format!("k-viewer-t10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file_path = dir.join("소설_원본.txt");
+        let content = "제1화 비 오는 날\r\n\r\n\r\n그는 어두운 밤거리를 혼자 걸으며\n창밖을 바라보며 별빛을 떠올렸다.\r\n끝.";
+        std::fs::write(&file_path, content.as_bytes()).expect("write");
+
+        let hash_before = compute_blake3(&file_path).expect("hash before");
+
+        // 1. Multi-encoding read
+        let doc = load_txt(&file_path, None).expect("load utf8");
+        let _ = load_txt(&file_path, Some(TextEncoding::Cp949)).expect("load cp949");
+
+        // 2. Display cleanup view (non-destructive)
+        let cleaned = build_cleaned_text(&doc.text, true, true);
+        assert!(cleaned.display_text.contains("걸으며 창밖을"));
+
+        // 3. Chunked search on original text
+        let hits = reader_core::search_section_chunked(
+            &SectionId::txt_main(),
+            0,
+            "본문",
+            &doc.text,
+            "별빛",
+            64,
+            &|| false,
+        )
+        .expect("search");
+        assert_eq!(hits.len(), 1);
+
+        // 4. SQLite bookmark CRUD
+        let mut db = HistoryStore::open_in_memory().expect("db");
+        let bid = db
+            .upsert_book_with_hash(
+                &hash_before,
+                &file_path.to_string_lossy(),
+                content.len() as i64,
+                1,
+                "소설_원본.txt",
+                Some("UTF-8"),
+            )
+            .expect("book");
+        let anchor = Anchor::from_text(SectionId::txt_main(), &doc.text, hits[0].byte_range.start);
+        let bm = db
+            .add_bookmark(bid, &anchor, &hits[0].excerpt)
+            .expect("add bm")
+            .expect("some");
+        assert_eq!(db.list_bookmarks(bid).expect("list").len(), 1);
+        let _ = db.delete_bookmark(bm.id).expect("del");
+
+        // Original file BLAKE3 hash must remain 100% identical.
+        let hash_after = compute_blake3(&file_path).expect("hash after");
+        assert_eq!(hash_before, hash_after);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

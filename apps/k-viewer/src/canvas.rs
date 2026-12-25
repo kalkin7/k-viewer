@@ -275,6 +275,10 @@ pub struct ReadingCanvas {
     pub link_color: Hsla,
     pub selection_bg: Hsla,
     pub divider_color: Hsla,
+    pub match_bg: Hsla,
+    pub active_match_bg: Hsla,
+    pub search_matches: Vec<Range<usize>>,
+    pub active_search_match: Option<Range<usize>>,
     pub selection: Option<Range<usize>>,
     pub state: Arc<Mutex<SharedLayoutState>>,
 }
@@ -302,6 +306,10 @@ pub struct CanvasPrepaint {
     link_color: Hsla,
     selection_bg: Hsla,
     divider_color: Hsla,
+    match_bg: Hsla,
+    active_match_bg: Hsla,
+    search_matches: Vec<Range<usize>>,
+    active_search_match: Option<Range<usize>>,
     letter_px: f32,
     selection: Option<Range<usize>>,
     rich_images: Vec<Option<String>>,
@@ -612,6 +620,10 @@ impl Element for ReadingCanvas {
             link_color: self.link_color,
             selection_bg: self.selection_bg,
             divider_color: self.divider_color,
+            match_bg: self.match_bg,
+            active_match_bg: self.active_match_bg,
+            search_matches: self.search_matches.clone(),
+            active_search_match: self.active_search_match.clone(),
             letter_px: self.letter_px,
             selection: self.selection.clone(),
             rich_images,
@@ -642,6 +654,29 @@ impl Element for ReadingCanvas {
         let clip_bot = clip_top + bounds.size.height.as_f32();
 
         for col in &prepaint.columns {
+            // Paint search match highlights (excluded from LayoutKey so never triggers reflow).
+            for mr in &prepaint.search_matches {
+                let is_active = prepaint.active_search_match.as_ref() == Some(mr);
+                let fill_color = if is_active {
+                    prepaint.active_match_bg
+                } else {
+                    prepaint.match_bg
+                };
+                for r in selection_rects_for_lines(&col.slice.lines, mr.clone()) {
+                    let ry = col.y + r.y;
+                    if ry + r.height < clip_top || ry > clip_bot {
+                        continue;
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(col.x + r.x), px(ry)),
+                            size(px(r.width), px(r.height)),
+                        ),
+                        fill_color,
+                    ));
+                }
+            }
+
             if let Some(sel) = &prepaint.selection {
                 for r in selection_rects_for_lines(&col.slice.lines, sel.clone()) {
                     let ry = col.y + r.y;
