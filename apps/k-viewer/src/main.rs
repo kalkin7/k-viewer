@@ -1725,45 +1725,20 @@ impl Render for KViewerApp {
                         cx,
                     ))
                     .child(div().mx_1().w(px(1.0)).h(px(18.0)).bg(line))
-                    .child(
-                        div()
-                            .id("tb-settings")
-                            .w(px(32.0))
-                            .h(px(30.0))
-                            .rounded_md()
-                            .bg(if self.settings_open {
-                                Hsla { a: 0.14, ..accent }
+                    .child(self.icon_btn(
+                        "tb-settings",
+                        IconName::SettingsGa,
+                        "독서 설정 · Ctrl+,",
+                        self.settings_open,
+                        |t, w, _| {
+                            if t.settings_open {
+                                t.close_settings(w);
                             } else {
-                                Hsla { a: 0.0, ..ink }
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Hsla { a: 0.11, ..accent }))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    SimpleTooltip::new("독서 설정 · Ctrl+,", bar_bg, ink, line)
-                                })
-                                .into()
-                            })
-                            .on_click(cx.listener(|t, _, w, cx| {
-                                if t.settings_open {
-                                    t.close_settings(w);
-                                } else {
-                                    t.open_settings(w);
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .font_family("Batang")
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if self.settings_open { accent } else { ink })
-                                    .child("가"),
-                            ),
-                    )
+                                t.open_settings(w);
+                            }
+                        },
+                        cx,
+                    ))
                     .child(self.icon_btn(
                         "tb-focus",
                         IconName::Focus,
