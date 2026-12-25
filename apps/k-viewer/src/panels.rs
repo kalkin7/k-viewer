@@ -270,7 +270,9 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
         .border_color(line)
         .flex()
         .flex_col()
+        .occlude()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .px_4()
@@ -333,7 +335,14 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                     cx,
                 )),
         )
-        .child(div().flex_1().overflow_hidden().p_3().child(body))
+        .child(
+            div()
+                .id("lp-body")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_3()
+                .child(body),
+        )
 }
 
 pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl IntoElement {
@@ -869,7 +878,9 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
         .border_color(line)
         .flex()
         .flex_col()
+        .occlude()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .px_4()
@@ -932,7 +943,14 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     cx,
                 )),
         )
-        .child(div().flex_1().overflow_hidden().p_4().child(body))
+        .child(
+            div()
+                .id("rp-body")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_4()
+                .child(body),
+        )
         .child(
             div()
                 .px_4()

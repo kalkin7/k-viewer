@@ -1255,12 +1255,25 @@ impl KViewerApp {
         }
 
         div()
+            .id("start-screen-bg")
             .flex_1()
             .w_full()
             .flex()
             .items_center()
             .justify_center()
             .p_8()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    if this.left_panel_open || this.settings_open {
+                        if this.settings_open {
+                            this.close_settings(true, w);
+                        }
+                        this.left_panel_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .w(px(680.0))
@@ -1962,6 +1975,7 @@ impl Render for KViewerApp {
                     .right_0()
                     .flex()
                     .flex_col()
+                    .occlude()
                     .child(tb);
                 if let Some(tabs_el) = tab_slot.take() {
                     overlay_top = overlay_top.child(tabs_el);
@@ -1969,7 +1983,15 @@ impl Render for KViewerApp {
                 root = root.child(overlay_top);
             }
             if show_bottom && let Some(ft) = foot_slot.take() {
-                root = root.child(div().absolute().bottom_0().left_0().right_0().child(ft));
+                root = root.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .occlude()
+                        .child(ft),
+                );
             }
         }
 
