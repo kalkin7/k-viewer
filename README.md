@@ -4,13 +4,13 @@ Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT).
 
 ## 현재 단계
 
-- **M0 기술 검증 완료** (명세 1.2 기준)
+- **M1 TXT 세로 흐름 완료** (명세 1.2 기준)
   - Rust 2024 워크스페이스 (`reader-core`, `formats`, `layout`, `store`, `apps/k-viewer`)
   - GPUI `=0.3.0` + `gpui_platform = "=0.3.0"` (`d3d11` + `DirectWrite`) 고정
-  - 커스텀 타이틀바(CSD) 드래그/최소화/최대화/닫기 연결
-  - DirectWrite 한글 글꼴명 조회(`바탕`·`맑은 고딕` 정확 매칭 확인)
-  - `layout` 크레이트와 동일한 `WindowTextSystem::shape_line` 측정기로 `letter_px` 자간 및 양쪽 정렬(`0.5em` 상한) 검증
-  - BGRA 절차적 삽화 `RenderImage` 표시 및 T14 3테마(밝게·종이색·어둡게) 비교 스트립
+  - **R03 다중 인코딩·스트리밍 TXT**: BOM → UTF-8 → UTF-16 휴리스틱 → CP949(`encoding_rs::EUC_KR`), 64 KiB 청크 디코딩, 희소 줄 색인, 읽기 전용 열기 및 수동 인코딩 전환
+  - **R02 뷰포트 우선 한 쪽 보기**: 현재 화면만 조판(`layout_one_page`), 64페이지 캐시, `PageHistory` 앞/뒤/처음/끝 이동 및 진행률(`0%`–`100%`)
+  - **R01 단일 파일 열기**: 시작 화면, `Ctrl+O` 파일 대화상자, 탐색기 드래그 앤 드롭(한글·공백 경로 지원), 오류/인코딩 경고 배너
+  - 커스텀 타이틀바(CSD), 다크 테마 강조색(`#90CBB8`), 키보드/좌우 클릭(4px 드래그 제외)/휠 조작
 
 ## 빌드 및 실행 (Windows 11 x64)
 
@@ -27,10 +27,10 @@ cargo build --release --locked --bin k-viewer
 & ".\target\release\k-viewer.exe" ".\tests\fixtures\한글 소설.txt"
 ```
 
-자동 M0 진단 모드:
+M1 성능 벤치마크 모드:
 
 ```powershell
-& ".\target\release\k-viewer.exe" --m0-check ".\tests\fixtures\한글 소설.txt"
+& ".\target\release\k-viewer.exe" --m1-bench ".\tests\fixtures\한글 소설.txt"
 ```
 
 ## 문서

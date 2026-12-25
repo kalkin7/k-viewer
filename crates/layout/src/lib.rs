@@ -1,4 +1,5 @@
-//! Deterministic paragraph layout, tracking (`letter_px`), justification (R02c), and hit-mapping.
+//! Deterministic paragraph layout, viewport-first single-page pagination (R02),
+//! tracking (`letter_px`), justification (R02c), and hit-mapping.
 
 use reader_core::{TextAlignment, WrapPolicy};
 use std::ops::Range;
@@ -51,6 +52,87 @@ impl LaidOutLine {
             .find(|s| !s.is_space)
             .map(|s| s.x + s.width)
             .unwrap_or(0.0)
+    }
+}
+
+/// One laid-out single page covering `[start_offset, end_offset)` in the base UTF-8 string.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageSlice {
+    pub start_offset: usize,
+    pub end_offset: usize,
+    pub lines: Vec<LaidOutLine>,
+    pub reached_eof: bool,
+}
+
+/// Tracks confirmed page start offsets for fast backward navigation without full-book indexing.
+#[derive(Debug, Clone, Default)]
+pub struct PageHistory {
+    starts: Vec<usize>,
+    current_idx: usize,
+}
+
+impl PageHistory {
+    pub fn new() -> Self {
+        Self {
+            starts: vec![0],
+            current_idx: 0,
+        }
+    }
+
+    pub fn current_start(&self) -> usize {
+        self.starts.get(self.current_idx).copied().unwrap_or(0)
+    }
+
+    /// 1-indexed page number.
+    pub fn current_page_number(&self) -> usize {
+        self.current_idx + 1
+    }
+
+    pub fn advance_to(&mut self, next_offset: usize) {
+        if self.current_idx + 1 < self.starts.len() {
+            if self.starts[self.current_idx + 1] == next_offset {
+                self.current_idx += 1;
+                return;
+            }
+            self.starts.truncate(self.current_idx + 1);
+        }
+        if next_offset > self.current_start() {
+            self.starts.push(next_offset);
+            self.current_idx += 1;
+        }
+    }
+
+    pub fn go_prev(&mut self) -> Option<usize> {
+        if self.current_idx == 0 {
+            return None;
+        }
+        self.current_idx -= 1;
+        Some(self.starts[self.current_idx])
+    }
+
+    pub fn go_home(&mut self) -> usize {
+        self.starts.clear();
+        self.starts.push(0);
+        self.current_idx = 0;
+        0
+    }
+
+    /// Preserve reading anchor across resize / font change by resetting history at `offset`.
+    pub fn reset_to_offset(&mut self, offset: usize) {
+        self.starts.clear();
+        self.starts.push(offset);
+        self.current_idx = 0;
+    }
+
+    /// Compute reading progress percentage per R02 (0% for empty, 100% at EOF).
+    pub fn progress_percent(total_bytes: usize, end_offset: usize, reached_eof: bool) -> f64 {
+        if total_bytes == 0 {
+            return 0.0;
+        }
+        if reached_eof || end_offset >= total_bytes {
+            return 100.0;
+        }
+        ((end_offset as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0)
     }
 }
 
@@ -319,6 +401,176 @@ fn build_line(mut tokens: Vec<Token>, box_spec: LineBox, params: &LayoutParams) 
     }
 }
 
+struct ParagraphCtx {
+    para_start: usize,
+    is_para_start: bool,
+    start_y: f32,
+    max_y: Option<f32>,
+    allow_overflow_first: bool,
+    em_width: f32,
+}
+
+/// Lay out a single paragraph slice `[para_start, para_start + para.len())`,
+/// yielding lines until complete or `max_y` would be exceeded (always emitting at least one line
+/// when `allow_overflow_first` is true).
+fn layout_paragraph_limited(
+    para: &str,
+    ctx: ParagraphCtx,
+    params: &LayoutParams,
+    measurer: &mut impl TextMeasurer,
+    out_lines: &mut Vec<LaidOutLine>,
+) -> (f32, usize, bool) {
+    let ParagraphCtx {
+        para_start,
+        is_para_start,
+        start_y,
+        max_y,
+        allow_overflow_first,
+        em_width,
+    } = ctx;
+    let mut y = start_y;
+    let max_width = params.column_width;
+    let tokens = tokenize_paragraph(para, para_start, params, measurer);
+    let mut line_tokens: Vec<Token> = Vec::new();
+    let mut line_w = 0.0;
+    let mut is_first_line = is_para_start;
+    let mut emitted_any = false;
+    let mut consumed_end = para_start;
+
+    let try_push = |tokens: Vec<Token>,
+                    line_start_x: f32,
+                    is_para_end: bool,
+                    y: &mut f32,
+                    emitted: &mut bool,
+                    consumed: &mut usize,
+                    out: &mut Vec<LaidOutLine>|
+     -> bool {
+        if let Some(limit) = max_y
+            && *y + params.line_height > limit + 0.01
+            && (*emitted || !allow_overflow_first)
+        {
+            return false;
+        }
+        let line = build_line(
+            tokens,
+            LineBox {
+                start_x: line_start_x,
+                y: *y,
+                height: params.line_height,
+                target_right: max_width,
+                is_paragraph_end: is_para_end,
+                em_width,
+            },
+            params,
+        );
+        *consumed = line.byte_range.end;
+        *y += params.line_height;
+        *emitted = true;
+        out.push(line);
+        true
+    };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        let line_start_x = if is_first_line { params.indent_px } else { 0.0 };
+        let line_avail = (max_width - line_start_x).max(1.0);
+
+        if line_tokens.is_empty() && tok.is_space && !is_first_line {
+            consumed_end = consumed_end.max(tok.byte_range.end);
+            i += 1;
+            continue;
+        }
+
+        let inter = if !line_tokens.is_empty()
+            && !tok.is_space
+            && !line_tokens.last().is_some_and(|t| t.is_space)
+            && params.letter_px.abs() >= f32::EPSILON
+        {
+            params.letter_px
+        } else {
+            0.0
+        };
+
+        if !line_tokens.is_empty() && line_w + inter + tok.width > line_avail {
+            if tok
+                .text
+                .graphemes(true)
+                .next()
+                .is_some_and(is_closing_punct)
+                && line_w + inter + tok.width <= line_avail + em_width * 0.6
+            {
+                line_w += inter + tok.width;
+                line_tokens.push(tok);
+                i += 1;
+                continue;
+            }
+            if !try_push(
+                std::mem::take(&mut line_tokens),
+                line_start_x,
+                false,
+                &mut y,
+                &mut emitted_any,
+                &mut consumed_end,
+                out_lines,
+            ) {
+                return (y, consumed_end, false);
+            }
+            line_w = 0.0;
+            is_first_line = false;
+            continue;
+        }
+
+        if line_tokens.is_empty() && tok.width > line_avail && !tok.is_space {
+            let parts = split_overlong_token(tok, line_avail, params.letter_px, measurer);
+            let mut part_iter = parts.into_iter().peekable();
+            while let Some(part) = part_iter.next() {
+                if part_iter.peek().is_some() {
+                    if !try_push(
+                        vec![part],
+                        line_start_x,
+                        false,
+                        &mut y,
+                        &mut emitted_any,
+                        &mut consumed_end,
+                        out_lines,
+                    ) {
+                        return (y, consumed_end, false);
+                    }
+                    is_first_line = false;
+                } else {
+                    line_w = part.width;
+                    line_tokens.push(part);
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        line_w += inter + tok.width;
+        line_tokens.push(tok);
+        i += 1;
+    }
+
+    if !line_tokens.is_empty() {
+        let line_start_x = if is_first_line { params.indent_px } else { 0.0 };
+        if !try_push(
+            line_tokens,
+            line_start_x,
+            true,
+            &mut y,
+            &mut emitted_any,
+            &mut consumed_end,
+            out_lines,
+        ) {
+            return (y, consumed_end, false);
+        }
+        y += params.paragraph_gap_px;
+    }
+
+    (y, para_start + para.len(), true)
+}
+
 /// Lay out normalized text (LF paragraph breaks) into positioned lines and segments.
 pub fn layout_text(
     text: &str,
@@ -329,15 +581,13 @@ pub fn layout_text(
         return Vec::new();
     }
     let em_width = measurer.em_width().max(1.0);
-    let max_width = params.column_width;
     let mut lines = Vec::new();
     let mut y = 0.0;
     let mut offset = 0usize;
 
     for raw_para in text.split('\n') {
         let para_start = offset;
-        offset += raw_para.len() + 1; // +1 for LF
-
+        offset += raw_para.len() + 1;
         if raw_para.is_empty() {
             lines.push(LaidOutLine {
                 y,
@@ -351,120 +601,177 @@ pub fn layout_text(
             y += params.line_height + params.paragraph_gap_px;
             continue;
         }
-
-        let tokens = tokenize_paragraph(raw_para, para_start, params, measurer);
-        let mut line_tokens: Vec<Token> = Vec::new();
-        let mut line_w = 0.0;
-        let mut is_first_line = true;
-
-        let mut i = 0;
-        while i < tokens.len() {
-            let tok = tokens[i].clone();
-            let line_start_x = if is_first_line { params.indent_px } else { 0.0 };
-            let line_avail = (max_width - line_start_x).max(1.0);
-
-            if line_tokens.is_empty() && tok.is_space {
-                // Skip leading spaces on wrapped continuation lines only.
-                if !is_first_line {
-                    i += 1;
-                    continue;
-                }
-            }
-
-            let inter = if !line_tokens.is_empty()
-                && !tok.is_space
-                && !line_tokens.last().is_some_and(|t| t.is_space)
-                && params.letter_px.abs() >= f32::EPSILON
-            {
-                params.letter_px
-            } else {
-                0.0
-            };
-
-            if !line_tokens.is_empty() && line_w + inter + tok.width > line_avail {
-                // Simple hanging rule: avoid starting a wrapped line with closing punctuation.
-                if tok
-                    .text
-                    .graphemes(true)
-                    .next()
-                    .is_some_and(is_closing_punct)
-                    && line_w + inter + tok.width <= line_avail + em_width * 0.6
-                {
-                    line_w += inter + tok.width;
-                    line_tokens.push(tok);
-                    i += 1;
-                    continue;
-                }
-                lines.push(build_line(
-                    std::mem::take(&mut line_tokens),
-                    LineBox {
-                        start_x: line_start_x,
-                        y,
-                        height: params.line_height,
-                        target_right: max_width,
-                        is_paragraph_end: false,
-                        em_width,
-                    },
-                    params,
-                ));
-                y += params.line_height;
-                line_w = 0.0;
-                is_first_line = false;
-                continue;
-            }
-
-            if line_tokens.is_empty() && tok.width > line_avail && !tok.is_space {
-                let parts = split_overlong_token(tok, line_avail, params.letter_px, measurer);
-                let mut part_iter = parts.into_iter().peekable();
-                while let Some(part) = part_iter.next() {
-                    if part_iter.peek().is_some() {
-                        lines.push(build_line(
-                            vec![part],
-                            LineBox {
-                                start_x: line_start_x,
-                                y,
-                                height: params.line_height,
-                                target_right: max_width,
-                                is_paragraph_end: false,
-                                em_width,
-                            },
-                            params,
-                        ));
-                        y += params.line_height;
-                        is_first_line = false;
-                    } else {
-                        line_w = part.width;
-                        line_tokens.push(part);
-                    }
-                }
-                i += 1;
-                continue;
-            }
-
-            line_w += inter + tok.width;
-            line_tokens.push(tok);
-            i += 1;
-        }
-
-        if !line_tokens.is_empty() {
-            let line_start_x = if is_first_line { params.indent_px } else { 0.0 };
-            lines.push(build_line(
-                line_tokens,
-                LineBox {
-                    start_x: line_start_x,
-                    y,
-                    height: params.line_height,
-                    target_right: max_width,
-                    is_paragraph_end: true,
-                    em_width,
-                },
-                params,
-            ));
-            y += params.line_height + params.paragraph_gap_px;
-        }
+        let (next_y, _, _) = layout_paragraph_limited(
+            raw_para,
+            ParagraphCtx {
+                para_start,
+                is_para_start: true,
+                start_y: y,
+                max_y: None,
+                allow_overflow_first: true,
+                em_width,
+            },
+            params,
+            measurer,
+            &mut lines,
+        );
+        y = next_y;
     }
 
     lines
+}
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut off = offset.min(text.len());
+    while off > 0 && !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    off
+}
+
+/// Viewport-first single-page layout (R02): only processes paragraphs needed to fill `page_height`.
+/// Guarantees forward progress (`end_offset > start_offset`) whenever `start_offset < text.len()`.
+pub fn layout_one_page(
+    text: &str,
+    start_offset: usize,
+    page_height: f32,
+    params: &LayoutParams,
+    measurer: &mut impl TextMeasurer,
+) -> PageSlice {
+    if text.is_empty() {
+        return PageSlice {
+            start_offset: 0,
+            end_offset: 0,
+            lines: Vec::new(),
+            reached_eof: true,
+        };
+    }
+
+    let start = clamp_char_boundary(text, start_offset);
+    if start >= text.len() {
+        return PageSlice {
+            start_offset: text.len(),
+            end_offset: text.len(),
+            lines: Vec::new(),
+            reached_eof: true,
+        };
+    }
+
+    let em_width = measurer.em_width().max(1.0);
+    let max_y = page_height.max(params.line_height);
+    let mut lines = Vec::new();
+    let mut y = 0.0;
+    let mut cursor = start;
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let (para, has_lf) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], true),
+            None => (rest, false),
+        };
+        let is_para_start = cursor == 0 || text.as_bytes().get(cursor - 1) == Some(&b'\n');
+
+        if para.is_empty() {
+            if !lines.is_empty() && y + params.line_height > max_y + 0.01 {
+                break;
+            }
+            lines.push(LaidOutLine {
+                y,
+                height: params.line_height,
+                byte_range: cursor..(cursor + usize::from(has_lf)),
+                content_width: 0.0,
+                justified: false,
+                is_paragraph_end: true,
+                segments: Vec::new(),
+            });
+            y += params.line_height + params.paragraph_gap_px;
+            cursor += usize::from(has_lf);
+            continue;
+        }
+
+        // For very long single-line paragraphs (e.g., 100k chars without newline),
+        // feed only a bounded prefix so one page layout never tokenizes the whole document.
+        let max_slice = 8 * 1024;
+        let (slice, is_chunk_truncated) = if para.len() > max_slice {
+            let cut = clamp_char_boundary(para, max_slice);
+            (&para[..cut], true)
+        } else {
+            (para, false)
+        };
+
+        let allow_overflow = lines.is_empty();
+        let (next_y, consumed_end, finished_slice) = layout_paragraph_limited(
+            slice,
+            ParagraphCtx {
+                para_start: cursor,
+                is_para_start,
+                start_y: y,
+                max_y: Some(max_y),
+                allow_overflow_first: allow_overflow,
+                em_width,
+            },
+            params,
+            measurer,
+            &mut lines,
+        );
+
+        y = next_y;
+        if finished_slice && !is_chunk_truncated {
+            cursor += para.len() + usize::from(has_lf);
+        } else {
+            cursor = consumed_end.max(cursor + 1);
+            cursor = clamp_char_boundary(text, cursor);
+            break;
+        }
+    }
+
+    // Guarantee forward progress even under degenerate parameters.
+    if cursor <= start && start < text.len() {
+        let step = text[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        cursor = (start + step).min(text.len());
+    }
+
+    let reached_eof = cursor >= text.len();
+    PageSlice {
+        start_offset: start,
+        end_offset: cursor,
+        lines,
+        reached_eof,
+    }
+}
+
+/// Find the start offset of the final page by paginating forward from a bounded tail window.
+pub fn find_last_page_start(
+    text: &str,
+    page_height: f32,
+    params: &LayoutParams,
+    measurer: &mut impl TextMeasurer,
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let window = 64 * 1024;
+    let mut start = if text.len() > window {
+        let raw = clamp_char_boundary(text, text.len() - window);
+        match text[raw..].find('\n') {
+            Some(rel) => raw + rel + 1,
+            None => raw,
+        }
+    } else {
+        0
+    };
+
+    loop {
+        let page = layout_one_page(text, start, page_height, params, measurer);
+        if page.reached_eof || page.end_offset <= start {
+            return start;
+        }
+        start = page.end_offset;
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +938,128 @@ mod tests {
         let hitmap = HitMap { lines };
         let offset = hitmap.byte_offset_at(45.0, 10.0).expect("hit");
         assert!(text.is_char_boundary(offset));
-        assert_eq!(offset, 6); // '다'
+        assert_eq!(offset, 6);
+    }
+
+    #[test]
+    fn t02_single_page_pagination_handles_edges_at_320_and_1200() {
+        let mut m = MockMeasurer {
+            char_w: 20.0,
+            space_w: 6.0,
+            em_w: 20.0,
+        };
+        let long_100k = "가".repeat(10_000); // Keeps unit test snappy while testing chunked single-line slice
+        let cases = [
+            "",
+            "가",
+            "\u{1100}\u{1161}\u{11A8}",
+            "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦",
+            "https://example.com/very/long/url/without/spaces/0123456789abcdef",
+            long_100k.as_str(),
+        ];
+
+        for width in [320.0f32, 1200.0f32] {
+            let params = LayoutParams {
+                column_width: width,
+                line_height: 30.0,
+                letter_px: 0.0,
+                paragraph_gap_px: 6.0,
+                indent_px: 0.0,
+                alignment: TextAlignment::Left,
+                wrap: WrapPolicy::Word,
+            };
+            for text in cases {
+                let mut offset = 0usize;
+                let mut steps = 0usize;
+                loop {
+                    let page = layout_one_page(text, offset, 200.0, &params, &mut m);
+                    assert!(text.is_char_boundary(page.start_offset));
+                    assert!(text.is_char_boundary(page.end_offset));
+                    if text.is_empty() {
+                        assert!(page.reached_eof);
+                        assert_eq!(page.end_offset, 0);
+                        break;
+                    }
+                    assert!(page.end_offset > page.start_offset);
+                    offset = page.end_offset;
+                    steps += 1;
+                    assert!(steps < 5000, "pagination did not terminate");
+                    if page.reached_eof {
+                        assert_eq!(offset, text.len());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t02_100k_no_newline_makes_clean_forward_progress() {
+        let mut m = MockMeasurer {
+            char_w: 20.0,
+            space_w: 6.0,
+            em_w: 20.0,
+        };
+        let params = LayoutParams {
+            column_width: 320.0,
+            line_height: 30.0,
+            letter_px: 0.0,
+            paragraph_gap_px: 0.0,
+            indent_px: 0.0,
+            alignment: TextAlignment::Left,
+            wrap: WrapPolicy::Word,
+        };
+        let text = "가".repeat(100_000);
+        let p1 = layout_one_page(&text, 0, 300.0, &params, &mut m);
+        assert!(!p1.reached_eof);
+        assert!(p1.end_offset > 0 && p1.end_offset < text.len());
+        let p2 = layout_one_page(&text, p1.end_offset, 300.0, &params, &mut m);
+        assert_eq!(p2.start_offset, p1.end_offset);
+        assert!(p2.end_offset > p1.end_offset);
+    }
+
+    #[test]
+    fn page_history_forward_backward_round_trip_and_progress() {
+        let mut m = MockMeasurer {
+            char_w: 20.0,
+            space_w: 6.0,
+            em_w: 20.0,
+        };
+        let params = LayoutParams {
+            column_width: 300.0,
+            line_height: 30.0,
+            letter_px: 0.0,
+            paragraph_gap_px: 6.0,
+            indent_px: 0.0,
+            alignment: TextAlignment::Left,
+            wrap: WrapPolicy::Word,
+        };
+        let mut text = String::new();
+        for i in 1..=60 {
+            text.push_str(&format!("{i:04}번째 한글 문장입니다.\n"));
+        }
+
+        let mut hist = PageHistory::new();
+        let mut seen = vec![0usize];
+        loop {
+            let page = layout_one_page(&text, hist.current_start(), 180.0, &params, &mut m);
+            if page.reached_eof {
+                assert_eq!(
+                    PageHistory::progress_percent(text.len(), page.end_offset, page.reached_eof),
+                    100.0
+                );
+                break;
+            }
+            hist.advance_to(page.end_offset);
+            seen.push(page.end_offset);
+        }
+        assert!(seen.len() >= 4);
+
+        while let Some(prev) = hist.go_prev() {
+            seen.pop();
+            assert_eq!(prev, *seen.last().expect("matching history start"));
+        }
+        assert_eq!(hist.current_start(), 0);
+        assert_eq!(PageHistory::progress_percent(0, 0, true), 0.0);
     }
 }

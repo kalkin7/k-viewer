@@ -1,77 +1,88 @@
-//! k-viewer M0 technical verification binary (Windows GPUI 0.3.0 + DirectWrite + D3D11).
+//! k-viewer M1: Single-page TXT reader with multi-encoding detection, CSD titlebar,
+//! explorer drag-drop, keyboard/mouse/wheel navigation, and latency benchmark mode.
 
-use formats::load_utf8_txt;
+use formats::{TextEncoding, TxtDocument, load_txt};
 use gpui::{
-    App, AppContext, Bounds, Context, Element, ElementId, Entity, Font, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-    ParentElement, Pixels, Render, RenderImage, Rgba, SharedString, StatefulInteractiveElement,
-    Style, Styled, TextAlign, TextRun, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, WindowTextSystem, div, font, img, point, px, size,
+    App, AppContext, Bounds, Context, Element, ElementId, Entity, ExternalPaths, FocusHandle,
+    Focusable, Font, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Style, Styled, TextAlign, TextRun, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, WindowTextSystem, div, font, point, px, size,
 };
-use image::{Frame, RgbaImage};
-use layout::{LaidOutLine, LayoutParams, TextMeasurer, layout_text};
-use reader_core::{
-    ChromeMode, FontSettings, Settings, TextAlignment, ThemeColors, ThemePreset, ViewMode,
-    WrapPolicy, parse_hex_color,
+use layout::{
+    LayoutParams, PageHistory, PageSlice, TextMeasurer, find_last_page_start, layout_one_page,
 };
+use reader_core::{Settings, TextAlignment, ThemeColors, ThemePreset, parse_hex_color};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
-const SAMPLE_FALLBACK_TEXT: &str = "\
-제1화 비 오는 정류장
-
-“그는 ‘괜찮아요?’라고 물었다.”
-첫차에서 내린 사람은 나뿐이었다. 겹받침: 닭·삶·뷁힣, 옛한글: ㆍㅿㆁ, 한자: 漢字(漢文), 영문: ABC 123, 괄호: (소괄호) [대괄호] 「겹낫표」 『이중낫표』, 이모지: 👨‍👩‍👧‍👦 📚 ☔.
-
-긴 문단 양쪽 정렬 검증: 바람이 불 때마다 젖은 수국 잎에서 빗방울이 굴러떨어졌고, 낮은 돌담을 따라 걷는 동안 신발 끝이 차갑게 젖었다. 멀리 강 건너에서 첫 기차 소리가 낮게 울렸으며, 골목 모퉁이 이발소의 기울어진 간판은 십오 년 전과 똑같은 자리에 걸려 있었다.
-https://example.com/very/long/url/without/spaces/for/grapheme-boundary-wrapping-check/0123456789abcdef
-끝.";
-
-const T14_STRIP_SAMPLE: &str =
-    "“그는 ‘괜찮아요?’라고 물었다.” 닭·삶·뷁힣 ㆍㅿㆁ 漢字 ABC 123 👨‍👩‍👧‍👦 (괄호)";
+const MARGIN_X: f32 = 36.0;
+const MARGIN_Y: f32 = 32.0;
+const PAGE_CACHE_LIMIT: usize = 64;
+const CLICK_DRAG_THRESHOLD_PX: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 struct CliArgs {
     file_path: Option<PathBuf>,
-    m0_check: bool,
-    m0_report: Option<PathBuf>,
+    bench: bool,
+    report_path: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
     let mut args = std::env::args_os().skip(1);
     let mut file_path = None;
-    let mut m0_check = false;
-    let mut m0_report = None;
+    let mut bench = false;
+    let mut report_path = None;
     while let Some(arg) = args.next() {
-        if arg == "--m0-check" {
-            m0_check = true;
-        } else if arg == "--m0-report" {
-            m0_report = args.next().map(PathBuf::from);
+        if arg == "--m1-bench" {
+            bench = true;
+        } else if arg == "--report" {
+            report_path = args.next().map(PathBuf::from);
         } else if file_path.is_none() {
             file_path = Some(PathBuf::from(arg));
         }
     }
     CliArgs {
         file_path,
-        m0_check,
-        m0_report,
+        bench,
+        report_path,
     }
 }
 
 fn hex_to_hsla(hex: &str) -> Hsla {
     let (r, g, b) = parse_hex_color(hex).unwrap_or((0x41, 0x3B, 0x30));
-    let rgba = Rgba {
+    Rgba {
         r: r as f32 / 255.0,
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
         a: 1.0,
-    };
-    rgba.into()
+    }
+    .into()
 }
 
-/// Resolve Korean or English font family names against DirectWrite's enumerated list.
+fn theme_bar_bg(preset: ThemePreset, colors: &ThemeColors) -> Hsla {
+    match preset {
+        ThemePreset::Paper => hex_to_hsla("#FAF8F2"),
+        ThemePreset::Light => hex_to_hsla("#FFFFFF"),
+        ThemePreset::Dark => hex_to_hsla("#292C30"),
+        ThemePreset::Custom => hex_to_hsla(&colors.background),
+    }
+}
+
+/// Theme-aware accent color (fixes low-contrast dark-theme active buttons).
+fn theme_accent(preset: ThemePreset) -> Hsla {
+    match preset {
+        ThemePreset::Paper => hex_to_hsla("#276C60"),
+        ThemePreset::Light => hex_to_hsla("#216755"),
+        ThemePreset::Dark => hex_to_hsla("#90CBB8"),
+        ThemePreset::Custom => hex_to_hsla("#276C60"),
+    }
+}
+
 fn resolve_korean_font_name(requested: &str, available: &[String]) -> (String, bool) {
     let candidates: &[&str] = match requested {
         "바탕" | "Batang" => &["바탕", "Batang", "바탕체", "BatangChe"],
@@ -96,56 +107,6 @@ fn make_gpui_font(family: &str, weight: u16) -> Font {
     let mut f = font(family.to_string());
     f.weight = FontWeight(weight as f32);
     f
-}
-
-/// Create a clean procedural landscape illustration in BGRA format for M0 image rendering check.
-fn build_m0_illustration() -> Arc<RenderImage> {
-    let w = 280u32;
-    let h = 112u32;
-    let mut img_buf = RgbaImage::new(w, h);
-    for y in 0..h {
-        let ty = y as f32 / h as f32;
-        for x in 0..w {
-            let tx = x as f32 / w as f32;
-            // Warm sky gradient
-            let mut r = 232.0 - ty * 26.0;
-            let mut g = 224.0 - ty * 24.0;
-            let mut b = 204.0 - ty * 28.0;
-
-            // Soft sun disc
-            let dx = x as f32 - 214.0;
-            let dy = y as f32 - 34.0;
-            if dx * dx + dy * dy <= 16.0 * 16.0 {
-                r = 204.0;
-                g = 142.0;
-                b = 92.0;
-            }
-
-            // Layered misty hills (written directly as BGRA for GPUI RenderImage)
-            let hill1 = 76.0 - 20.0 * (tx * 3.8).sin().abs() - 10.0 * (tx * 9.0 + 0.5).cos();
-            let hill2 = 88.0 - 18.0 * (tx * 4.5 + 1.1).sin().abs();
-            let hill3 = 98.0 - 12.0 * (tx * 6.0 + 2.2).cos().abs();
-            if y as f32 > hill1 {
-                r = 160.0;
-                g = 180.0;
-                b = 172.0;
-            }
-            if y as f32 > hill2 {
-                r = 104.0;
-                g = 140.0;
-                b = 130.0;
-            }
-            if y as f32 > hill3 {
-                r = 45.0;
-                g = 106.0;
-                b = 94.0;
-            }
-
-            // GPUI RenderImage expects BGRA channel order
-            img_buf.put_pixel(x, y, image::Rgba([b as u8, g as u8, r as u8, 255]));
-        }
-    }
-    Arc::new(RenderImage::new([Frame::new(img_buf)]))
 }
 
 struct GpuiMeasurer<'a> {
@@ -194,34 +155,97 @@ impl TextMeasurer for GpuiMeasurer<'_> {
     }
 }
 
-struct CanvasPrepaint {
-    lines: Vec<LaidOutLine>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    doc_id: u64,
+    col_w_tenths: u32,
+    page_h_tenths: u32,
+    font_family: String,
+    font_weight: u16,
+    font_size_tenths: u32,
+    line_height_tenths: u32,
+    letter_tenths: i32,
+    para_em_tenths: u32,
+    align: u8,
+}
+
+struct CachedLayoutState {
+    key: Option<LayoutKey>,
+    pages: HashMap<usize, PageSlice>,
+    order: Vec<usize>,
+    last_page_end: usize,
+    last_reached_eof: bool,
+    last_page_h: f32,
+    last_col_w: f32,
+}
+
+impl CachedLayoutState {
+    fn new() -> Self {
+        Self {
+            key: None,
+            pages: HashMap::new(),
+            order: Vec::new(),
+            last_page_end: 0,
+            last_reached_eof: true,
+            last_page_h: 600.0,
+            last_col_w: 760.0,
+        }
+    }
+
+    fn ensure_key(&mut self, key: LayoutKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.pages.clear();
+            self.order.clear();
+        }
+    }
+
+    fn get(&self, offset: usize) -> Option<&PageSlice> {
+        self.pages.get(&offset)
+    }
+
+    fn insert(&mut self, offset: usize, slice: PageSlice) {
+        if self.pages.contains_key(&offset) {
+            return;
+        }
+        if self.order.len() >= PAGE_CACHE_LIMIT {
+            let evict = self.order.remove(0);
+            self.pages.remove(&evict);
+        }
+        self.order.push(offset);
+        self.pages.insert(offset, slice);
+    }
+}
+
+struct PagePrepaint {
+    slice: PageSlice,
     font: Font,
     font_size: Pixels,
     color: Hsla,
     letter_px: f32,
-    max_justify_delta_px: f32,
-    justified_line_count: usize,
-    total_height: f32,
+    col_left: f32,
+    top_y: f32,
 }
 
-struct NovelCanvas {
+struct PageCanvas {
+    doc_id: u64,
     text: Arc<str>,
+    start_offset: usize,
     font_family: String,
     font_weight: u16,
     font_size_px: f32,
     line_height_mult: f32,
     letter_px: f32,
     paragraph_em: f32,
+    max_column_px: f32,
     alignment: TextAlignment,
-    wrap: WrapPolicy,
     text_color: Hsla,
-    on_metrics: Arc<dyn Fn(f32, usize, usize, f32)>,
+    cache: Arc<Mutex<CachedLayoutState>>,
 }
 
-impl Element for NovelCanvas {
+impl Element for PageCanvas {
     type RequestLayoutState = ();
-    type PrepaintState = CanvasPrepaint;
+    type PrepaintState = PagePrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -240,7 +264,7 @@ impl Element for NovelCanvas {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(480.0).into();
+        style.size.height = gpui::relative(1.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -253,52 +277,82 @@ impl Element for NovelCanvas {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let col_w = bounds.size.width.as_f32().max(120.0);
-        let font_size = px(self.font_size_px);
-        let line_h = (self.font_size_px * self.line_height_mult).round();
+        let avail_w = (bounds.size.width.as_f32() - MARGIN_X * 2.0).max(160.0);
+        let col_w = avail_w.min(self.max_column_px);
+        let col_left = bounds.origin.x.as_f32() + ((bounds.size.width.as_f32() - col_w) * 0.5);
+        let top_y = bounds.origin.y.as_f32() + MARGIN_Y;
+        let line_h = (self.font_size_px * self.line_height_mult)
+            .round()
+            .max(12.0);
+        let page_h = (bounds.size.height.as_f32() - MARGIN_Y * 2.0).max(line_h);
+
+        let key = LayoutKey {
+            doc_id: self.doc_id,
+            col_w_tenths: (col_w * 10.0).round() as u32,
+            page_h_tenths: (page_h * 10.0).round() as u32,
+            font_family: self.font_family.clone(),
+            font_weight: self.font_weight,
+            font_size_tenths: (self.font_size_px * 10.0).round() as u32,
+            line_height_tenths: (self.line_height_mult * 10.0).round() as u32,
+            letter_tenths: (self.letter_px * 10.0).round() as i32,
+            para_em_tenths: (self.paragraph_em * 10.0).round() as u32,
+            align: match self.alignment {
+                TextAlignment::Left => 0,
+                TextAlignment::Justify => 1,
+            },
+        };
+
         let gpui_font = make_gpui_font(&self.font_family, self.font_weight);
+        let font_size = px(self.font_size_px);
 
-        let params = LayoutParams {
-            column_width: col_w,
-            line_height: line_h,
-            letter_px: self.letter_px,
-            paragraph_gap_px: (self.font_size_px * self.paragraph_em).round(),
-            indent_px: 0.0,
-            alignment: self.alignment,
-            wrap: self.wrap,
-        };
-
-        let mut measurer = GpuiMeasurer {
-            ts: window.text_system(),
-            font: gpui_font.clone(),
-            font_size,
-            color: self.text_color,
-        };
-        let lines = layout_text(&self.text, &params, &mut measurer);
-
-        let mut max_delta = 0.0f32;
-        let mut justified_count = 0usize;
-        for line in &lines {
-            if line.justified {
-                justified_count += 1;
-                let delta = (line.right_edge() - col_w).abs();
-                if delta > max_delta {
-                    max_delta = delta;
+        let slice = {
+            let mut guard = self.cache.lock().expect("cache lock");
+            guard.ensure_key(key);
+            guard.last_page_h = page_h;
+            guard.last_col_w = col_w;
+            let cached = guard.get(self.start_offset).cloned();
+            let s = match cached {
+                Some(hit) => hit,
+                None => {
+                    let params = LayoutParams {
+                        column_width: col_w,
+                        line_height: line_h,
+                        letter_px: self.letter_px,
+                        paragraph_gap_px: (self.font_size_px * self.paragraph_em).round(),
+                        indent_px: 0.0,
+                        alignment: self.alignment,
+                        wrap: reader_core::WrapPolicy::Word,
+                    };
+                    let mut measurer = GpuiMeasurer {
+                        ts: window.text_system(),
+                        font: gpui_font.clone(),
+                        font_size,
+                        color: self.text_color,
+                    };
+                    let computed = layout_one_page(
+                        &self.text,
+                        self.start_offset,
+                        page_h,
+                        &params,
+                        &mut measurer,
+                    );
+                    guard.insert(self.start_offset, computed.clone());
+                    computed
                 }
-            }
-        }
-        let total_height = lines.last().map(|l| l.y + l.height).unwrap_or(0.0);
-        (self.on_metrics)(max_delta, justified_count, lines.len(), col_w);
+            };
+            guard.last_page_end = s.end_offset;
+            guard.last_reached_eof = s.reached_eof;
+            s
+        };
 
-        CanvasPrepaint {
-            lines,
+        PagePrepaint {
+            slice,
             font: gpui_font,
             font_size,
             color: self.text_color,
             letter_px: self.letter_px,
-            max_justify_delta_px: max_delta,
-            justified_line_count: justified_count,
-            total_height,
+            col_left,
+            top_y,
         }
     }
 
@@ -306,26 +360,14 @@ impl Element for NovelCanvas {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = (
-            prepaint.max_justify_delta_px,
-            prepaint.justified_line_count,
-            prepaint.total_height,
-        );
-        let origin_x = bounds.origin.x.as_f32();
-        let origin_y = bounds.origin.y.as_f32();
-        let max_y = origin_y + bounds.size.height.as_f32();
-
-        for line in &prepaint.lines {
-            let ly = origin_y + line.y;
-            if ly > max_y {
-                break;
-            }
+        for line in &prepaint.slice.lines {
+            let ly = prepaint.top_y + line.y;
             for seg in &line.segments {
                 if seg.is_space {
                     continue;
@@ -346,7 +388,7 @@ impl Element for NovelCanvas {
                         None,
                     );
                     let _ = shaped.paint(
-                        point(px(origin_x + seg.x), px(ly)),
+                        point(px(prepaint.col_left + seg.x), px(ly)),
                         px(line.height),
                         TextAlign::Left,
                         None,
@@ -354,7 +396,7 @@ impl Element for NovelCanvas {
                         cx,
                     );
                 } else {
-                    let mut gx = origin_x + seg.x;
+                    let mut gx = prepaint.col_left + seg.x;
                     for g in seg.text.graphemes(true) {
                         let run = TextRun {
                             len: g.len(),
@@ -387,79 +429,252 @@ impl Element for NovelCanvas {
     }
 }
 
-struct MetricsState {
-    max_justify_delta: f32,
-    justified_lines: usize,
-    total_lines: usize,
-    col_width: f32,
-}
-
-struct KViewerM0 {
-    title: String,
-    text: Arc<str>,
+struct KViewerApp {
+    focus_handle: FocusHandle,
+    doc: Option<TxtDocument>,
+    doc_id: u64,
+    history: PageHistory,
     settings: Settings,
     resolved_font: String,
-    font_exact_match: bool,
-    available_font_count: usize,
-    illustration: Arc<RenderImage>,
-    metrics: Arc<std::sync::Mutex<MetricsState>>,
-    m0_check: bool,
-    m0_report: Option<PathBuf>,
+    cache: Arc<Mutex<CachedLayoutState>>,
+    error_banner: Option<String>,
+    encoding_warning: bool,
+    mouse_down_pos: Option<Point<Pixels>>,
+    stage_width: f32,
+    bench_mode: bool,
+    bench_report: Option<PathBuf>,
     start_instant: Instant,
     frame_count: usize,
-    reported: bool,
+    bench_done: bool,
 }
 
-impl KViewerM0 {
+impl Focusable for KViewerApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl KViewerApp {
     fn new(
-        title: String,
-        text: String,
-        m0_check: bool,
-        m0_report: Option<PathBuf>,
+        focus_handle: FocusHandle,
+        initial_path: Option<PathBuf>,
+        bench_mode: bool,
+        bench_report: Option<PathBuf>,
         start_instant: Instant,
     ) -> Self {
-        let mut settings = Settings::default();
-        // Start in justify mode during M0 check so justification alignment is actively verified.
-        if m0_check {
-            settings.view.alignment = TextAlignment::Justify;
-            settings.font.letter_px = 0.0;
-        }
-        Self {
-            title,
-            text: Arc::from(text),
-            settings,
+        let mut app = Self {
+            focus_handle,
+            doc: None,
+            doc_id: 0,
+            history: PageHistory::new(),
+            settings: Settings::default(),
             resolved_font: String::new(),
-            font_exact_match: false,
-            available_font_count: 0,
-            illustration: build_m0_illustration(),
-            metrics: Arc::new(std::sync::Mutex::new(MetricsState {
-                max_justify_delta: 0.0,
-                justified_lines: 0,
-                total_lines: 0,
-                col_width: 0.0,
-            })),
-            m0_check,
-            m0_report,
+            cache: Arc::new(Mutex::new(CachedLayoutState::new())),
+            error_banner: None,
+            encoding_warning: false,
+            mouse_down_pos: None,
+            stage_width: 1080.0,
+            bench_mode,
+            bench_report,
             start_instant,
             frame_count: 0,
-            reported: false,
+            bench_done: false,
+        };
+        if let Some(p) = initial_path {
+            app.open_path(&p, None);
+        }
+        app
+    }
+
+    fn ensure_font_resolved(&mut self, window: &Window) {
+        let available = window.text_system().all_font_names();
+        let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
+        self.resolved_font = resolved;
+    }
+
+    fn open_path(&mut self, path: &Path, override_enc: Option<TextEncoding>) {
+        match load_txt(path, override_enc) {
+            Ok(doc) => {
+                let keep_offset = if self.doc.as_ref().and_then(|d| d.path.as_deref()) == Some(path)
+                {
+                    self.history.current_start().min(doc.text.len())
+                } else {
+                    0
+                };
+                self.doc_id += 1;
+                self.encoding_warning = !doc.detection.confident || doc.detection.had_replacement;
+                self.doc = Some(doc);
+                self.error_banner = None;
+                self.history.reset_to_offset(keep_offset);
+                if let Ok(mut g) = self.cache.lock() {
+                    g.pages.clear();
+                    g.order.clear();
+                }
+            }
+            Err(err) => {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.error_banner = Some(format!("'{name}' 열기 실패: {err}"));
+            }
         }
     }
 
-    fn ensure_fonts_resolved(&mut self, window: &Window) {
-        let available = window.text_system().all_font_names();
-        self.available_font_count = available.len();
-        let (resolved, exact) = resolve_korean_font_name(&self.settings.font.family, &available);
-        self.resolved_font = resolved;
-        self.font_exact_match = exact;
+    fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("TXT 파일 열기")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_path(&first, None);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    fn write_m0_report(&self, scale_factor: f32, window: &Window) {
-        let available = window.text_system().all_font_names();
-        let (batang_res, batang_exact) = resolve_korean_font_name("바탕", &available);
-        let (malgun_res, malgun_exact) = resolve_korean_font_name("맑은 고딕", &available);
-        let m = self.metrics.lock().expect("metrics lock");
-        let elapsed_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+    fn reload_with_encoding(&mut self, enc: TextEncoding) {
+        if let Some(path) = self.doc.as_ref().and_then(|d| d.path.clone()) {
+            self.open_path(&path, Some(enc));
+        }
+    }
+
+    fn layout_params_snapshot(&self, col_w: f32) -> LayoutParams {
+        LayoutParams {
+            column_width: col_w,
+            line_height: (self.settings.font.size_px * self.settings.font.line_height)
+                .round()
+                .max(12.0),
+            letter_px: self.settings.font.letter_px,
+            paragraph_gap_px: (self.settings.font.size_px * self.settings.font.paragraph_em)
+                .round(),
+            indent_px: 0.0,
+            alignment: self.settings.view.alignment,
+            wrap: reader_core::WrapPolicy::Word,
+        }
+    }
+
+    fn next_page(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let (end_offset, reached_eof) = self
+            .cache
+            .lock()
+            .map(|g| (g.last_page_end, g.last_reached_eof))
+            .unwrap_or((0, true));
+        if !reached_eof {
+            self.history.advance_to(end_offset);
+        }
+    }
+
+    fn prev_page(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let _ = self.history.go_prev();
+    }
+
+    fn go_home(&mut self) {
+        if self.doc.is_some() {
+            self.history.go_home();
+        }
+    }
+
+    fn go_end(&mut self, window: &Window) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let (col_w, page_h) = self
+            .cache
+            .lock()
+            .map(|g| (g.last_col_w, g.last_page_h))
+            .unwrap_or((760.0, 600.0));
+        let params = self.layout_params_snapshot(col_w);
+        let mut measurer = GpuiMeasurer {
+            ts: window.text_system(),
+            font: make_gpui_font(&self.resolved_font, self.settings.font.weight),
+            font_size: px(self.settings.font.size_px),
+            color: hex_to_hsla(&self.settings.theme.active_colors().text),
+        };
+        let last_start = find_last_page_start(&doc.text, page_h, &params, &mut measurer);
+        self.history.reset_to_offset(last_start);
+    }
+
+    fn adjust_font_size(&mut self, delta: f32) {
+        self.settings.font.size_px = (self.settings.font.size_px + delta).clamp(12.0, 60.0);
+        // Preserve current sentence anchor across font change.
+        let keep = self.history.current_start();
+        self.history.reset_to_offset(keep);
+    }
+
+    fn run_m1_bench(&self, window: &Window) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let (col_w, page_h) = self
+            .cache
+            .lock()
+            .map(|g| (g.last_col_w, g.last_page_h))
+            .unwrap_or((760.0, 600.0));
+        let params = self.layout_params_snapshot(col_w);
+        let mut measurer = GpuiMeasurer {
+            ts: window.text_system(),
+            font: make_gpui_font(&self.resolved_font, self.settings.font.weight),
+            font_size: px(self.settings.font.size_px),
+            color: hex_to_hsla(&self.settings.theme.active_colors().text),
+        };
+
+        let mut miss_ms = Vec::with_capacity(100);
+        let mut starts = vec![0usize];
+        let mut page_cache: HashMap<usize, PageSlice> = HashMap::new();
+        let mut offset = 0usize;
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let page = layout_one_page(&doc.text, offset, page_h, &params, &mut measurer);
+            miss_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let eof = page.reached_eof;
+            let next = page.end_offset;
+            page_cache.insert(offset, page);
+            if eof {
+                break;
+            }
+            starts.push(next);
+            offset = next;
+        }
+
+        let mut hit_ms = Vec::with_capacity(100);
+        for &s in starts.iter().rev().take(100) {
+            let t0 = Instant::now();
+            let _ = page_cache.get(&s);
+            hit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let pct = |samples: &mut [f64], p: f64| -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            samples.sort_by(f64::total_cmp);
+            let idx = ((samples.len() - 1) as f64 * p).round() as usize;
+            samples[idx]
+        };
+
+        let miss_p50 = pct(&mut miss_ms, 0.50);
+        let miss_p95 = pct(&mut miss_ms, 0.95);
+        let miss_max = pct(&mut miss_ms, 1.00);
+        let hit_p50 = pct(&mut hit_ms, 0.50);
+        let hit_p95 = pct(&mut hit_ms, 0.95);
+        let hit_max = pct(&mut hit_ms, 1.00);
+
         let data_dir = store::resolve_data_dir(
             std::env::current_exe()
                 .ok()
@@ -470,42 +685,98 @@ impl KViewerM0 {
                 .as_deref(),
         );
         let report = format!(
-            "=== k-viewer M0 Verification Report ===\n\
+            "=== k-viewer M1 Benchmark Report ===\n\
              title: {}\n\
              data_dir: {}\n\
-             elapsed_to_frame_{}_ms: {:.2}\n\
+             raw_bytes: {}\n\
+             utf8_bytes: {}\n\
+             encoding: {}\n\
+             sparse_index_entries: {}\n\
              scale_factor: {:.2}\n\
-             available_fonts: {}\n\
-             font_batang: {} (exact_match={})\n\
-             font_malgun: {} (exact_match={})\n\
-             alignment: {:?}\n\
-             letter_px: {:.2}\n\
-             column_width_px: {:.1}\n\
-             total_lines: {}\n\
-             justified_lines: {}\n\
-             max_justify_right_edge_delta_px: {:.3}\n\
-             renderer: gpui 0.3.0 / gpui_platform_windows (d3d11 + DirectWrite)\n",
-            self.title,
+             startup_to_first_body_ms: {:.2}\n\
+             miss_samples: {}\n\
+             miss_p50_ms: {:.3}\n\
+             miss_p95_ms: {:.3}\n\
+             miss_max_ms: {:.3}\n\
+             hit_samples: {}\n\
+             hit_p50_ms: {:.3}\n\
+             hit_p95_ms: {:.3}\n\
+             hit_max_ms: {:.3}\n",
+            doc.title,
             data_dir.display(),
-            self.frame_count,
-            elapsed_ms,
-            scale_factor,
-            available.len(),
-            batang_res,
-            batang_exact,
-            malgun_res,
-            malgun_exact,
-            self.settings.view.alignment,
-            self.settings.font.letter_px,
-            m.col_width,
-            m.total_lines,
-            m.justified_lines,
-            m.max_justify_delta,
+            doc.raw_len,
+            doc.text.len(),
+            doc.encoding.label(),
+            doc.line_index.len(),
+            window.scale_factor(),
+            startup_ms,
+            miss_ms.len(),
+            miss_p50,
+            miss_p95,
+            miss_max,
+            hit_ms.len(),
+            hit_p50,
+            hit_p95,
+            hit_max,
         );
         print!("{report}");
-        if let Some(path) = &self.m0_report {
+        if let Some(path) = &self.bench_report {
             let _ = std::fs::write(path, &report);
         }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+
+        match (ctrl, shift, key) {
+            (true, false, "o") => self.prompt_open_file(cx),
+            (true, false, "home") => self.go_home(),
+            (true, false, "end") => self.go_end(window),
+            (true, false, "=") | (true, true, "+") | (true, false, "+") => {
+                self.adjust_font_size(1.0)
+            }
+            (true, false, "-") => self.adjust_font_size(-1.0),
+            (true, false, "0") => {
+                self.settings.font.size_px = 20.0;
+                let keep = self.history.current_start();
+                self.history.reset_to_offset(keep);
+            }
+            (false, false, "right") | (false, false, "pagedown") | (false, false, "down") => {
+                self.next_page()
+            }
+            (false, false, "left") | (false, false, "pageup") | (false, false, "up") => {
+                self.prev_page()
+            }
+            (false, false, "space") => self.next_page(),
+            (false, true, "space") => self.prev_page(),
+            (false, false, "escape") => {
+                self.error_banner = None;
+                self.encoding_warning = false;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn handle_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let dy = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32() / 24.0,
+        };
+        if dy.abs() < 0.01 {
+            return;
+        }
+        if ev.modifiers.control {
+            self.adjust_font_size(if dy > 0.0 { 1.0 } else { -1.0 });
+        } else if dy < 0.0 {
+            self.next_page();
+        } else {
+            self.prev_page();
+        }
+        cx.notify();
     }
 
     fn tool_btn(
@@ -518,9 +789,9 @@ impl KViewerM0 {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fg = hex_to_hsla(&colors.text);
-        let accent = hex_to_hsla("#276C60");
+        let accent = theme_accent(self.settings.theme.preset);
         let bg = if active {
-            Hsla { a: 0.14, ..accent }
+            Hsla { a: 0.16, ..accent }
         } else {
             Hsla { a: 0.0, ..fg }
         };
@@ -533,6 +804,7 @@ impl KViewerM0 {
             .text_color(if active { accent } else { fg })
             .text_xs()
             .cursor_pointer()
+            .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
                 cx.notify();
@@ -541,88 +813,51 @@ impl KViewerM0 {
     }
 }
 
-impl Render for KViewerM0 {
+impl Render for KViewerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.resolved_font.is_empty() {
-            self.ensure_fonts_resolved(window);
+            self.ensure_font_resolved(window);
         }
+        self.stage_width = window.viewport_size().width.as_f32().max(1.0);
 
-        let colors = self.settings.theme.active_colors();
-        let bg = hex_to_hsla(&colors.background);
-        let bar_bg = match self.settings.theme.preset {
-            ThemePreset::Paper => hex_to_hsla("#FAF8F2"),
-            ThemePreset::Light => hex_to_hsla("#FFFFFF"),
-            ThemePreset::Dark => hex_to_hsla("#292C30"),
-            ThemePreset::Custom => hex_to_hsla(&colors.background),
-        };
-        let ink = hex_to_hsla(&colors.text);
-        let heading = hex_to_hsla(&colors.heading);
-        let muted = hex_to_hsla(&colors.muted);
-        let line_color = Hsla { a: 0.14, ..ink };
-        let scale_factor = window.scale_factor();
-
-        let _ = (
-            ChromeMode::Normal,
-            ViewMode::Single,
-            FontSettings::default().indent_em,
-        );
-
-        // In --m0-check mode, let 2 frames render so layout metrics settle, then print report & quit.
-        self.frame_count += 1;
-        if self.m0_check && !self.reported {
+        if self.bench_mode && !self.bench_done {
+            self.frame_count += 1;
             if self.frame_count >= 2 {
-                self.reported = true;
-                self.write_m0_report(scale_factor, window);
-                window.defer(cx, |_, cx| {
-                    cx.quit();
-                });
+                self.bench_done = true;
+                self.run_m1_bench(window);
+                window.defer(cx, |_, cx| cx.quit());
             } else {
                 window.request_animation_frame();
             }
         }
 
-        let metrics_arc = Arc::clone(&self.metrics);
-        let canvas = NovelCanvas {
-            text: Arc::clone(&self.text),
-            font_family: self.resolved_font.clone(),
-            font_weight: self.settings.font.weight,
-            font_size_px: self.settings.font.size_px,
-            line_height_mult: self.settings.font.line_height,
-            letter_px: self.settings.font.letter_px,
-            paragraph_em: self.settings.font.paragraph_em,
-            alignment: self.settings.view.alignment,
-            wrap: self.settings.font.wrap,
-            text_color: ink,
-            on_metrics: Arc::new(move |max_d, j_lines, t_lines, cw| {
-                if let Ok(mut g) = metrics_arc.lock() {
-                    g.max_justify_delta = max_d;
-                    g.justified_lines = j_lines;
-                    g.total_lines = t_lines;
-                    g.col_width = cw;
-                }
-            }),
-        };
+        let colors = self.settings.theme.active_colors();
+        let bg = hex_to_hsla(&colors.background);
+        let bar_bg = theme_bar_bg(self.settings.theme.preset, &colors);
+        let ink = hex_to_hsla(&colors.text);
+        let heading = hex_to_hsla(&colors.heading);
+        let muted = hex_to_hsla(&colors.muted);
+        let accent = theme_accent(self.settings.theme.preset);
+        let line_color = Hsla { a: 0.14, ..ink };
+        let scale_factor = window.scale_factor();
 
-        let metrics_snapshot = self
-            .metrics
+        let has_doc = self.doc.is_some();
+        let title_str = self
+            .doc
+            .as_ref()
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| "k-viewer".to_string());
+        let current_enc = self.doc.as_ref().map(|d| d.encoding);
+        let is_empty_doc = self.doc.as_ref().is_some_and(|d| d.text.is_empty());
+
+        let (end_offset, reached_eof) = self
+            .cache
             .lock()
-            .map(|m| (m.max_justify_delta, m.justified_lines, m.total_lines))
-            .unwrap_or((0.0, 0, 0));
-
-        let title_str = self.title.clone();
-        let resolved_info = format!(
-            "글꼴: {} ({}) · 배율 {:.0}% · 정렬 오차 {:.2}px ({}/{})",
-            self.resolved_font,
-            if self.font_exact_match {
-                "정확"
-            } else {
-                "대체"
-            },
-            scale_factor * 100.0,
-            metrics_snapshot.0,
-            metrics_snapshot.1,
-            metrics_snapshot.2
-        );
+            .map(|g| (g.last_page_end, g.last_reached_eof))
+            .unwrap_or((0, true));
+        let total_bytes = self.doc.as_ref().map(|d| d.text.len()).unwrap_or(0);
+        let progress = PageHistory::progress_percent(total_bytes, end_offset, reached_eof);
+        let page_num = self.history.current_page_number();
 
         let is_batang = self.settings.font.family == "바탕";
         let is_malgun = self.settings.font.family == "맑은 고딕";
@@ -630,10 +865,138 @@ impl Render for KViewerM0 {
         let is_paper = self.settings.theme.preset == ThemePreset::Paper;
         let is_light = self.settings.theme.preset == ThemePreset::Light;
         let is_dark = self.settings.theme.preset == ThemePreset::Dark;
-        let sz = self.settings.font.size_px;
-        let ls = self.settings.font.letter_px;
 
-        div()
+        let body_area = match &self.doc {
+            None => div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    div()
+                        .w(px(460.0))
+                        .p_8()
+                        .rounded_xl()
+                        .bg(bar_bg)
+                        .border_1()
+                        .border_color(line_color)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent)
+                                .child("k-viewer"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("읽던 문장이 바로 열리는 한국어 소설 뷰어"),
+                        )
+                        .child(
+                            div()
+                                .id("start-open-btn")
+                                .px_5()
+                                .py_2()
+                                .rounded_md()
+                                .bg(accent)
+                                .text_color(bar_bg)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_open_file(cx);
+                                }))
+                                .child("TXT 파일 열기 (Ctrl+O)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("또는 탐색기에서 TXT 파일을 이 창에 끌어다 놓으세요."),
+                        ),
+                )
+                .into_any_element(),
+            Some(doc) if is_empty_doc => div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(muted)
+                .child(format!("'{}' — 빈 파일입니다.", doc.title))
+                .into_any_element(),
+            Some(doc) => {
+                let canvas = PageCanvas {
+                    doc_id: self.doc_id,
+                    text: Arc::clone(&doc.text),
+                    start_offset: self.history.current_start(),
+                    font_family: self.resolved_font.clone(),
+                    font_weight: self.settings.font.weight,
+                    font_size_px: self.settings.font.size_px,
+                    line_height_mult: self.settings.font.line_height,
+                    letter_px: self.settings.font.letter_px,
+                    paragraph_em: self.settings.font.paragraph_em,
+                    max_column_px: self.settings.view.max_column_px,
+                    alignment: self.settings.view.alignment,
+                    text_color: ink,
+                    cache: Arc::clone(&self.cache),
+                };
+                div()
+                    .id("reading-stage")
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.mouse_down_pos = Some(ev.position);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                            if let Some(down) = this.mouse_down_pos.take() {
+                                let dx = ev.position.x.as_f32() - down.x.as_f32();
+                                let dy = ev.position.y.as_f32() - down.y.as_f32();
+                                if (dx * dx + dy * dy).sqrt() <= CLICK_DRAG_THRESHOLD_PX {
+                                    if ev.position.x.as_f32() < this.stage_width * 0.5 {
+                                        this.prev_page();
+                                    } else {
+                                        this.next_page();
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        this.handle_wheel(ev, cx);
+                    }))
+                    .child(canvas)
+                    .into_any_element()
+            }
+        };
+
+        let mut root = div()
+            .id("k-viewer-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(first) = paths.0.first() {
+                    this.open_path(first, None);
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -660,10 +1023,68 @@ impl Render for KViewerM0 {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(hex_to_hsla("#276C60"))
+                                    .text_color(accent)
                                     .child("k-viewer"),
                             )
-                            .child(div().text_xs().text_color(muted).child("M0 기술 검증")),
+                            .child(self.tool_btn(
+                                "open-btn",
+                                "열기",
+                                false,
+                                &colors,
+                                |this, _, cx| this.prompt_open_file(cx),
+                                cx,
+                            ))
+                            .when_some(current_enc, |row, enc| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(self.tool_btn(
+                                            "enc-utf8",
+                                            "UTF-8",
+                                            matches!(
+                                                enc,
+                                                TextEncoding::Utf8 | TextEncoding::Utf8Bom
+                                            ),
+                                            &colors,
+                                            |this, _, _| {
+                                                this.reload_with_encoding(TextEncoding::Utf8)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(self.tool_btn(
+                                            "enc-cp949",
+                                            "CP949",
+                                            enc == TextEncoding::Cp949,
+                                            &colors,
+                                            |this, _, _| {
+                                                this.reload_with_encoding(TextEncoding::Cp949)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(self.tool_btn(
+                                            "enc-u16le",
+                                            "UTF-16LE",
+                                            enc == TextEncoding::Utf16Le,
+                                            &colors,
+                                            |this, _, _| {
+                                                this.reload_with_encoding(TextEncoding::Utf16Le)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(self.tool_btn(
+                                            "enc-u16be",
+                                            "UTF-16BE",
+                                            enc == TextEncoding::Utf16Be,
+                                            &colors,
+                                            |this, _, _| {
+                                                this.reload_with_encoding(TextEncoding::Utf16Be)
+                                            },
+                                            cx,
+                                        )),
+                                )
+                            }),
                     )
                     // Drag region
                     .child(
@@ -676,16 +1097,101 @@ impl Render for KViewerM0 {
                             .window_control_area(WindowControlArea::Drag)
                             .child(div().text_sm().text_color(heading).child(title_str)),
                     )
-                    // Windows CSD controls
+                    // Quick reading controls + CSD buttons
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .h_full()
+                            .gap_1()
+                            .child(self.tool_btn(
+                                "font-batang",
+                                "바탕",
+                                is_batang,
+                                &colors,
+                                |this, window, _| {
+                                    this.settings.font.family = "바탕".into();
+                                    this.ensure_font_resolved(window);
+                                },
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "font-malgun",
+                                "맑은 고딕",
+                                is_malgun,
+                                &colors,
+                                |this, window, _| {
+                                    this.settings.font.family = "맑은 고딕".into();
+                                    this.ensure_font_resolved(window);
+                                },
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "sz-dec",
+                                "−",
+                                false,
+                                &colors,
+                                |this, _, _| this.adjust_font_size(-1.0),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{:.0}", self.settings.font.size_px)),
+                            )
+                            .child(self.tool_btn(
+                                "sz-inc",
+                                "+",
+                                false,
+                                &colors,
+                                |this, _, _| this.adjust_font_size(1.0),
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "align-left",
+                                "왼쪽",
+                                !is_justify,
+                                &colors,
+                                |this, _, _| this.settings.view.alignment = TextAlignment::Left,
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "align-justify",
+                                "양쪽",
+                                is_justify,
+                                &colors,
+                                |this, _, _| this.settings.view.alignment = TextAlignment::Justify,
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "theme-paper",
+                                "종이",
+                                is_paper,
+                                &colors,
+                                |this, _, _| this.settings.theme.preset = ThemePreset::Paper,
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "theme-light",
+                                "밝게",
+                                is_light,
+                                &colors,
+                                |this, _, _| this.settings.theme.preset = ThemePreset::Light,
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "theme-dark",
+                                "어둡게",
+                                is_dark,
+                                &colors,
+                                |this, _, _| this.settings.theme.preset = ThemePreset::Dark,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .id("csd-min")
-                                    .w(px(44.0))
+                                    .w(px(40.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -698,7 +1204,7 @@ impl Render for KViewerM0 {
                             .child(
                                 div()
                                     .id("csd-max")
-                                    .w(px(44.0))
+                                    .w(px(40.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -711,7 +1217,7 @@ impl Render for KViewerM0 {
                             .child(
                                 div()
                                     .id("csd-close")
-                                    .w(px(44.0))
+                                    .w(px(40.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -725,195 +1231,68 @@ impl Render for KViewerM0 {
                                     .child("×"),
                             ),
                     ),
-            )
-            // Verification toolbar
-            .child(
+            );
+
+        if let Some(err) = self.error_banner.clone() {
+            root = root.child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .bg(hex_to_hsla("#7F1D1D"))
+                    .text_color(hex_to_hsla("#FEF2F2"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(err)
+                    .child(
+                        div()
+                            .id("err-dismiss")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_banner = None;
+                                cx.notify();
+                            }))
+                            .child("닫기"),
+                    ),
+            );
+        }
+
+        if self.encoding_warning {
+            root = root.child(
                 div()
                     .w_full()
                     .px_4()
                     .py_2()
                     .bg(bar_bg)
                     .border_b_1()
-                    .border_color(line_color)
+                    .border_color(accent)
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(self.tool_btn(
-                        "font-batang",
-                        "바탕",
-                        is_batang,
-                        &colors,
-                        |this, window, _| {
-                            this.settings.font.family = "바탕".into();
-                            this.ensure_fonts_resolved(window);
-                        },
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "font-malgun",
-                        "맑은 고딕",
-                        is_malgun,
-                        &colors,
-                        |this, window, _| {
-                            this.settings.font.family = "맑은 고딕".into();
-                            this.ensure_fonts_resolved(window);
-                        },
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "sz-16",
-                        "16px",
-                        (sz - 16.0).abs() < 0.1,
-                        &colors,
-                        |this, _, _| this.settings.font.size_px = 16.0,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "sz-20",
-                        "20px",
-                        (sz - 20.0).abs() < 0.1,
-                        &colors,
-                        |this, _, _| this.settings.font.size_px = 20.0,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "sz-28",
-                        "28px",
-                        (sz - 28.0).abs() < 0.1,
-                        &colors,
-                        |this, _, _| this.settings.font.size_px = 28.0,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "ls-0",
-                        "자간 0",
-                        ls.abs() < 0.05,
-                        &colors,
-                        |this, _, _| this.settings.font.letter_px = 0.0,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "ls-15",
-                        "자간 +1.5",
-                        (ls - 1.5).abs() < 0.05,
-                        &colors,
-                        |this, _, _| this.settings.font.letter_px = 1.5,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "ls-m05",
-                        "자간 -0.5",
-                        (ls + 0.5).abs() < 0.05,
-                        &colors,
-                        |this, _, _| this.settings.font.letter_px = -0.5,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "align-left",
-                        "왼쪽 정렬",
-                        !is_justify,
-                        &colors,
-                        |this, _, _| this.settings.view.alignment = TextAlignment::Left,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "align-justify",
-                        "양쪽 정렬",
-                        is_justify,
-                        &colors,
-                        |this, _, _| this.settings.view.alignment = TextAlignment::Justify,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "theme-paper",
-                        "종이색",
-                        is_paper,
-                        &colors,
-                        |this, _, _| this.settings.theme.preset = ThemePreset::Paper,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "theme-light",
-                        "밝게",
-                        is_light,
-                        &colors,
-                        |this, _, _| this.settings.theme.preset = ThemePreset::Light,
-                        cx,
-                    ))
-                    .child(self.tool_btn(
-                        "theme-dark",
-                        "어둡게",
-                        is_dark,
-                        &colors,
-                        |this, _, _| this.settings.theme.preset = ThemePreset::Dark,
-                        cx,
-                    )),
-            )
-            // Main reading body + illustration
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .px_8()
-                    .py_5()
-                    .gap_4()
-                    .overflow_hidden()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(heading)
+                    .child("인코딩 자동 판별이 확실하지 않거나 대체 문자가 있습니다. 상단 인코딩 버튼으로 변경해 보세요.")
                     .child(
                         div()
-                            .w_full()
-                            .max_w(px(760.0))
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(canvas)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        img(Arc::clone(&self.illustration))
-                                            .w(px(280.0))
-                                            .h(px(112.0))
-                                            .rounded_md(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(heading)
-                                                    .child("T14 3테마 한글 가독성 비교"),
-                                            )
-                                            .child(render_theme_strip(
-                                                "밝게",
-                                                &ThemeColors::light(),
-                                            ))
-                                            .child(render_theme_strip(
-                                                "종이색",
-                                                &ThemeColors::paper(),
-                                            ))
-                                            .child(render_theme_strip(
-                                                "어둡게",
-                                                &ThemeColors::dark(),
-                                            )),
-                                    ),
-                            ),
+                            .id("enc-warn-dismiss")
+                            .cursor_pointer()
+                            .text_color(accent)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.encoding_warning = false;
+                                cx.notify();
+                            }))
+                            .child("닫기"),
                     ),
-            )
-            // Bottom status bar
+            );
+        }
+
+        root.child(body_area)
+            // Bottom Status Bar
             .child(
                 div()
-                    .h(px(36.0))
+                    .h(px(40.0))
                     .w_full()
                     .bg(bar_bg)
                     .border_t_1()
@@ -924,53 +1303,73 @@ impl Render for KViewerM0 {
                     .justify_between()
                     .text_xs()
                     .text_color(muted)
-                    .child(resolved_info)
-                    .child(format!("설치 글꼴 {}종 · d3d11", self.available_font_count)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.tool_btn(
+                                "prev-btn",
+                                "◀ 이전",
+                                false,
+                                &colors,
+                                |this, _, _| this.prev_page(),
+                                cx,
+                            ))
+                            .child(self.tool_btn(
+                                "next-btn",
+                                "다음 ▶",
+                                false,
+                                &colors,
+                                |this, _, _| this.next_page(),
+                                cx,
+                            ))
+                            .child(if has_doc {
+                                if reached_eof && !is_empty_doc {
+                                    format!("{page_num}쪽 (끝)")
+                                } else {
+                                    format!("{page_num}쪽")
+                                }
+                            } else {
+                                "열린 문서 없음".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(format!("{progress:.1}%")),
+                            )
+                            .child(
+                                current_enc
+                                    .map(|e| e.label().to_string())
+                                    .unwrap_or_else(|| "-".to_string()),
+                            )
+                            .child(format!("배율 {:.0}%", scale_factor * 100.0)),
+                    ),
             )
     }
 }
 
-fn render_theme_strip(label: &'static str, colors: &ThemeColors) -> impl IntoElement {
-    div()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .bg(hex_to_hsla(&colors.background))
-        .text_color(hex_to_hsla(&colors.text))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..hex_to_hsla(&colors.text)
-        })
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .child(
-            div()
-                .w(px(40.0))
-                .text_color(hex_to_hsla(&colors.muted))
-                .child(label),
-        )
-        .child(T14_STRIP_SAMPLE)
+trait WhenSomeExt: Sized {
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
 }
 
-fn load_initial_content(path: Option<&Path>) -> (String, String) {
-    if let Some(p) = path
-        && let Ok(section) = load_utf8_txt(p)
-    {
-        return (section.title, section.text);
-    }
-    (
-        "한글 소설.txt (내장 표본)".to_string(),
-        SAMPLE_FALLBACK_TEXT.to_string(),
-    )
-}
+impl<E: IntoElement> WhenSomeExt for E {}
 
 fn main() {
     let start_instant = Instant::now();
     let cli = parse_args();
-    let (title, text) = load_initial_content(cli.file_path.as_deref());
 
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1080.0), px(820.0)), cx);
@@ -983,13 +1382,14 @@ fn main() {
             }),
             ..Default::default()
         };
-        let title = title.clone();
-        let text = text.clone();
-        let m0_check = cli.m0_check;
-        let m0_report = cli.m0_report.clone();
-        cx.open_window(options, move |_window, cx| {
-            let view: Entity<KViewerM0> =
-                cx.new(|_| KViewerM0::new(title, text, m0_check, m0_report, start_instant));
+        let initial_path = cli.file_path.clone();
+        let bench = cli.bench;
+        let report = cli.report_path.clone();
+        cx.open_window(options, move |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            let view: Entity<KViewerApp> =
+                cx.new(|_| KViewerApp::new(focus, initial_path, bench, report, start_instant));
             view
         })
         .detach();
