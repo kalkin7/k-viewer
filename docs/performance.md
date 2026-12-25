@@ -6,10 +6,11 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
-## M6 최종 릴리스 벤치마크 및 패키징 기록 (2026-12-26)
-- 실행 파일 크기: `18.49 MiB` (`19,384,832 bytes`, `target\release\k-viewer.exe`)
-- 배포 ZIP 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, `7,559,103 bytes`)
-- 패키지 SHA256: `8fe18c122ce2afb70648f9a1ca42ee59a494333f6e4718f1197722bd48f5556f`
+## M6 최종 릴리스 벤치마크 및 패키징 기록 (2026-12-26 · `b403dca` 재패키징)
+- 실행 파일 크기: `18.51 MiB` (`19,407,872 bytes`, `target\release\k-viewer.exe`, PE Subsystem = `2` `Windows GUI`)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, `7,565,140 bytes`)
+- 패키지 SHA256: `4974820bfcc4877c0953376fedb51d4db0aedaa6f3a1c54cbdac976e75afa83b`
+- 참고: 아래 1 MiB / 50 MiB / 100p 수치는 `f1b66d1` 측정값이며, `b403dca`(제어/안정성 수정 + zero-copy 렌더링 개선) 스모크 결과 `--m2-verify` (`한글 소설.txt`) **`290.47 ms`** (`exit=0`) 및 `--version` (`k-viewer 0.1.0`, `exit=0`)을 재확인했습니다.
 
 ### 1 MiB 한글 UTF-8 TXT (`1,048,757 bytes`, 예열 1회 + 10회 반복)
 

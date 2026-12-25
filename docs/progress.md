@@ -1,5 +1,36 @@
 # k-viewer 진행 기록
 
+## 독립 리뷰 수정 및 2차 재리뷰 통과 (완료 · 2026-12-26 · 커밋 `b403dca`)
+
+### 1차 독립 리뷰 판정 및 수정 사항 (`CHANGES_REQUESTED` → `b403dca` 수정 → 2차 `PASS`)
+- **CRITICAL/HIGH 7건 수정 완료**:
+  1. `SearchInput` Windows 비-IME 인쇄 키 이중 입력 제거(`apps/k-viewer/src/search_input.rs`)
+  2. TXT 4 MiB 초과 · EPUB/ZIP 16 MiB 초과 백그라운드 BLAKE3 해시 및 `pending` 진행 위치 커밋 연결(`apps/k-viewer/src/main.rs`)
+  3. 손상된 `settings.json` 덮어쓰기 보호(`settings_parse_error` 플래그 유지, 다시 읽기/초기화 성공 시에만 해제)
+  4. `clear_slot()` 삭제 시 `settings.json`의 `slots`를 전체 교체해 실제 디스크 삭제 반영(`crates/store/src/settings.rs`)
+  5. `ViewMode::Scroll` 휠 스크롤 건너뛰기 수정(`compute_scroll_advance` 줄 단위 전진 + 잔여 픽셀 보존)
+  6. `close_tab`에서 앞쪽 탭(`idx < active_tab`) 닫기 시 활성 인덱스 보정
+  7. 릴리스 `WINDOWS_GUI` 서브시스템 적용(`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`) 및 `--version`/`--m2-verify`/`--m6-bench` 비패닉 stdout 출력(`write_all` + `flush`)
+- **MEDIUM 7건 및 선별 LOW 6건 수정 완료**:
+  - ZIP64 EOCD `checked_add(56)` 오버플로우 가드 + `MAX_CENTRAL_DIR_BYTES` (64 MiB) (`zip_safe.rs`)
+  - EPUB `read_resource_bytes` 누적 해제량(`Arc<AtomicU64>`) 한도 검증 (`epub.rs`)
+  - Windows `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 원자적 교체 (`settings.rs`, `state.rs`)
+  - 부분 손상 `settings.json` 복구 시 `slots` 포함 및 `weight`(100–900)/`gap_px`(0–200) 클램프
+  - IPC `ERROR_PIPE_CONNECTED` 허용, 상대 경로 `std::path::absolute` 정규화, `Drop` null 가드, `PIPE_ACCESS_INBOUND | PIPE_REJECT_REMOTE_CLIENTS` (`ipc.rs`)
+  - `Action::Recent`/`Action::ToggleToc` 탭 전환 순서 수정
+  - `cleaned_display: Option<Arc<str>>` zero-copy 및 `ReadingCanvas` 프레임당 `RichSection` 복제 제거
+  - `wcag_contrast_ratio` 잘못된 hex `1.0` 반환, `save_window_state_now` 가상 경로 사용, `undo_delete_bookmark` 오류 처리, `encoding_warning` 배너 안내, `zip-picker-backdrop` `on_mouse_up` 전파 차단
+- **2차 독립 재리뷰 결과**: **`PASS`** (CRITICAL/HIGH 7건 + MEDIUM 7건 `FIXED`, 신규 회귀 결함 0건)
+
+### 최종 검증 결과 (`b403dca`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **66개**: `reader-core` 18, `formats` 15, `layout` 12, `store` 7, `k-viewer` 14)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`18.51 MiB`**, PE Subsystem = `2` `Windows GUI`)
+- 최종 배포 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB` / `7,565,140 bytes`, SHA256 `4974820bfcc4877c0953376fedb51d4db0aedaa6f3a1c54cbdac976e75afa83b`)
+
+---
+
 ## M6 배포 준비·패키징·전체 회귀 및 성능 검증 (완료 · 2026-12-26)
 
 ### 완료한 항목

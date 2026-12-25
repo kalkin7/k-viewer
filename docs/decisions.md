@@ -1,5 +1,11 @@
 # k-viewer 기술 결정 기록
 
+## 2026-12-26 · 1차/2차 독립 리뷰 반영 결정 (`b403dca`)
+- **`WINDOWS_GUI` 서브시스템 + 비패닉 CLI 출력**: 릴리스 빌드에서 콘솔 창이 뜨지 않도록 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`를 적용하고, `--version`/`--m2-verify`/`--m6-bench`는 `write_all` + `flush`로 파이프 종료 시 패닉을 방지한다.
+- **Windows 원자적 파일 교체 (`MoveFileExW`)**: 기존 `settings.json`/`state.json`을 삭제한 뒤 `rename`하는 비원자적 구간을 제거하기 위해 `kernel32::MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`)를 사용한다.
+- **손상 `settings.json` 보호 & 슬롯 삭제 영속화**: `settings_parse_error`가 있는 동안 일반 저장을 차단하고, 정상 저장 시 `slots` 객체만 전체 교체해 다른 섹션의 미지 필드는 유지하면서 삭제된 슬롯을 디스크에서 제거한다.
+- **제로 카피 렌더링 & 백그라운드 해시**: `cleaned_display: Option<Arc<str>>`와 `ReadingCanvas`의 `epub_book` 직접 참조로 프레임당 대용량 복제를 없애고, 임계치 초과 TXT/EPUB/ZIP은 `pending_hash_docs` 큐로 백그라운드 BLAKE3 해시 후 `pending` 진행 위치를 커밋한다.
+
 ## 2026-12-26 · M6 배포·라이선스·첫 실행 설정·벤치마크 결정
 - **MIT + 외부 고지 자동 생성 (`scripts/generate-notices.ps1`)**: `Cargo.lock` 기반 `cargo metadata --filter-platform x86_64-pc-windows-msvc`에서 Windows x64 빌드 그래프의 외부 크레이트 341개를 결정론적으로 추출해 `THIRD_PARTY_NOTICES.md`를 생성한다. 카피레프트(GPL/LGPL/AGPL/SSPL) 의존성은 0건이다.
 - **첫 실행 `settings.json` 자동 생성 (`apps/k-viewer/src/main.rs`)**: `store::load_settings_detailed`는 단위 테스트에서 부작용 없이 동작하도록 읽기 전용을 유지하고, 실제 앱 진입점(`KViewerApp::new`)에서만 파일 미존재 시 `save_settings_checked`로 전체 기본 설정을 원자적으로 생성해 `R07`과 포터블 첫 실행 요구를 만족시킨다.
