@@ -1,10 +1,12 @@
 //! k-viewer M2: Single-instance tabbed Korean novel reader with Single/Spread/Scroll layout,
 //! Overlay panels, JSON settings, SQLite history, drag-selection copy, focus mode, and seek bar.
 
+mod assets;
 mod canvas;
 mod ipc;
 mod panels;
 
+use assets::{IconName, SimpleTooltip, render_icon};
 use canvas::{GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
 use formats::{TextEncoding, TxtDocument, load_txt};
 use gpui::{
@@ -1271,6 +1273,48 @@ impl KViewerApp {
             .child(label.into())
     }
 
+    fn icon_btn(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        icon: IconName,
+        tooltip_text: &'static str,
+        active: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = self.settings.theme.active_colors();
+        let ink = hex_to_hsla(&colors.text);
+        let accent = theme_accent(self.settings.theme.preset);
+        let bar_bg = theme_bar_bg(self.settings.theme.preset, &colors);
+        let border = Hsla { a: 0.16, ..ink };
+        let fg = if active { accent } else { ink };
+        let bg = if active {
+            Hsla { a: 0.14, ..accent }
+        } else {
+            Hsla { a: 0.0, ..ink }
+        };
+        div()
+            .id(id)
+            .w(px(32.0))
+            .h(px(30.0))
+            .rounded_md()
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(Hsla { a: 0.11, ..accent }))
+            .tooltip(move |_, cx| {
+                cx.new(|_| SimpleTooltip::new(tooltip_text, bar_bg, ink, border))
+                    .into()
+            })
+            .on_click(cx.listener(move |this, _, w, cx| {
+                on_click(this, w, cx);
+                cx.notify();
+            }))
+            .child(render_icon(icon, 17.0, fg))
+    }
+
     fn render_start_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.settings.theme.active_colors();
         let bar_bg = theme_bar_bg(self.settings.theme.preset, &colors);
@@ -1571,22 +1615,32 @@ impl Render for KViewerApp {
                     .gap_1()
                     .child(
                         div()
-                            .mr_2()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(accent)
-                            .child("k-viewer"),
+                            .mr_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(render_icon(IconName::Logo, 22.0, accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent)
+                                    .child("k-viewer"),
+                            ),
                     )
-                    .child(self.nav_btn(
+                    .child(div().mx_1().w(px(1.0)).h(px(18.0)).bg(line))
+                    .child(self.icon_btn(
                         "tb-open",
-                        "열기",
+                        IconName::FileOpen,
+                        "파일 열기 · Ctrl+O",
                         false,
                         |t, _, cx| t.prompt_open_file(cx),
                         cx,
                     ))
-                    .child(self.nav_btn(
+                    .child(self.icon_btn(
                         "tb-folder",
-                        "폴더",
+                        IconName::Folder,
+                        "폴더 열기 · Ctrl+Shift+O",
                         self.left_panel_open && self.left_tab == LeftPanelTab::Folder,
                         |t, _, _| {
                             if t.left_panel_open && t.left_tab == LeftPanelTab::Folder {
@@ -1598,9 +1652,10 @@ impl Render for KViewerApp {
                         },
                         cx,
                     ))
-                    .child(self.nav_btn(
+                    .child(self.icon_btn(
                         "tb-recent",
-                        "최근",
+                        IconName::Recent,
+                        "최근 파일·폴더 · Ctrl+R",
                         self.left_panel_open && self.left_tab == LeftPanelTab::Recent,
                         |t, _, _| {
                             t.refresh_recent_lists();
@@ -1608,6 +1663,21 @@ impl Render for KViewerApp {
                                 t.left_panel_open = false;
                             } else {
                                 t.left_tab = LeftPanelTab::Recent;
+                                t.left_panel_open = true;
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.icon_btn(
+                        "tb-toc",
+                        IconName::Toc,
+                        "목차 · Ctrl+T",
+                        self.left_panel_open && self.left_tab == LeftPanelTab::Toc,
+                        |t, _, _| {
+                            if t.left_panel_open && t.left_tab == LeftPanelTab::Toc {
+                                t.left_panel_open = false;
+                            } else {
+                                t.left_tab = LeftPanelTab::Toc;
                                 t.left_panel_open = true;
                             }
                         },
@@ -1630,51 +1700,83 @@ impl Render for KViewerApp {
                     .items_center()
                     .h_full()
                     .gap_1()
-                    .child(self.nav_btn(
+                    .child(self.icon_btn(
                         "tb-m1",
-                        "한 쪽",
+                        IconName::SinglePage,
+                        "한 쪽 · 1",
                         mode == ViewMode::Single,
                         |t, _, _| t.set_view_mode(ViewMode::Single),
                         cx,
                     ))
-                    .child(self.nav_btn(
+                    .child(self.icon_btn(
                         "tb-m2",
-                        "두 쪽",
+                        IconName::SpreadPage,
+                        "두 쪽 · 2",
                         mode == ViewMode::Spread,
                         |t, _, _| t.set_view_mode(ViewMode::Spread),
                         cx,
                     ))
-                    .child(self.nav_btn(
+                    .child(self.icon_btn(
                         "tb-m3",
-                        "스크롤",
+                        IconName::ScrollPage,
+                        "연속 스크롤 · 3",
                         mode == ViewMode::Scroll,
                         |t, _, _| t.set_view_mode(ViewMode::Scroll),
                         cx,
                     ))
-                    .child(self.nav_btn(
-                        "tb-settings",
-                        "설정",
-                        self.settings_open,
-                        |t, w, _| {
-                            if t.settings_open {
-                                t.close_settings(w);
+                    .child(div().mx_1().w(px(1.0)).h(px(18.0)).bg(line))
+                    .child(
+                        div()
+                            .id("tb-settings")
+                            .w(px(32.0))
+                            .h(px(30.0))
+                            .rounded_md()
+                            .bg(if self.settings_open {
+                                Hsla { a: 0.14, ..accent }
                             } else {
-                                t.open_settings(w);
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.nav_btn(
+                                Hsla { a: 0.0, ..ink }
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Hsla { a: 0.11, ..accent }))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    SimpleTooltip::new("독서 설정 · Ctrl+,", bar_bg, ink, line)
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|t, _, w, cx| {
+                                if t.settings_open {
+                                    t.close_settings(w);
+                                } else {
+                                    t.open_settings(w);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family("Batang")
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if self.settings_open { accent } else { ink })
+                                    .child("가"),
+                            ),
+                    )
+                    .child(self.icon_btn(
                         "tb-focus",
-                        "집중",
+                        IconName::Focus,
+                        "집중 모드 · F10",
                         is_focus,
                         |t, _, _| t.toggle_focus_mode(),
                         cx,
                     ))
+                    .child(div().ml_1().w(px(1.0)).h(px(18.0)).bg(line))
                     .child(
                         div()
                             .id("csd-min")
-                            .w(px(40.0))
+                            .w(px(42.0))
                             .h_full()
                             .flex()
                             .items_center()
@@ -1682,12 +1784,12 @@ impl Render for KViewerApp {
                             .window_control_area(WindowControlArea::Min)
                             .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
                             .on_click(|_, w, _| w.minimize_window())
-                            .child("—"),
+                            .child(render_icon(IconName::WinMin, 12.0, ink)),
                     )
                     .child(
                         div()
                             .id("csd-max")
-                            .w(px(40.0))
+                            .w(px(42.0))
                             .h_full()
                             .flex()
                             .items_center()
@@ -1695,27 +1797,24 @@ impl Render for KViewerApp {
                             .window_control_area(WindowControlArea::Max)
                             .hover(|s| s.bg(Hsla { a: 0.08, ..ink }))
                             .on_click(|_, w, _| w.zoom_window())
-                            .child("□"),
+                            .child(render_icon(IconName::WinMax, 12.0, ink)),
                     )
                     .child(
                         div()
                             .id("csd-close")
-                            .w(px(40.0))
+                            .w(px(42.0))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .window_control_area(WindowControlArea::Close)
-                            .hover(|s| {
-                                s.bg(hex_to_hsla("#C42B1C"))
-                                    .text_color(hex_to_hsla("#FFFFFF"))
-                            })
+                            .hover(|s| s.bg(hex_to_hsla("#C42B1C")))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.save_active_progress_now();
                                 this.save_window_state_now(w);
                                 cx.quit();
                             }))
-                            .child("×"),
+                            .child(render_icon(IconName::Close, 13.0, ink)),
                     ),
             );
 
@@ -1769,21 +1868,26 @@ impl Render for KViewerApp {
                     .child(
                         div()
                             .id(("tab-x", idx))
-                            .text_xs()
-                            .text_color(muted)
-                            .hover(|s| s.text_color(ink))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(Hsla { a: 0.12, ..ink }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(idx);
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(render_icon(IconName::Close, 11.0, muted)),
                     ),
             );
         }
-        tabbar = tabbar.child(self.nav_btn(
+        tabbar = tabbar.child(self.icon_btn(
             "tab-add",
-            "+",
+            IconName::Plus,
+            "새 파일 열기 · Ctrl+O",
             false,
             |t, _, cx| t.prompt_open_file(cx),
             cx,
@@ -1927,7 +2031,14 @@ impl Render for KViewerApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(self.nav_btn("ft-prev", "◀", false, |t, _, _| t.prev_screen(), cx))
+                        .child(self.icon_btn(
+                            "ft-prev",
+                            IconName::ChevronLeft,
+                            "이전 화면 · ←",
+                            false,
+                            |t, _, _| t.prev_screen(),
+                            cx,
+                        ))
                         .child(
                             div()
                                 .id("seek-track")
@@ -1953,7 +2064,14 @@ impl Render for KViewerApp {
                                     ),
                                 ),
                         )
-                        .child(self.nav_btn("ft-next", "▶", false, |t, _, _| t.next_screen(), cx))
+                        .child(self.icon_btn(
+                            "ft-next",
+                            IconName::ChevronRight,
+                            "다음 화면 · →",
+                            false,
+                            |t, _, _| t.next_screen(),
+                            cx,
+                        ))
                         .child(page_label),
                 )
                 .child(
@@ -1982,9 +2100,10 @@ impl Render for KViewerApp {
                                 cx,
                             ))
                         })
-                        .child(self.nav_btn(
+                        .child(self.icon_btn(
                             "ft-full",
-                            "전체 화면",
+                            IconName::Fullscreen,
+                            "전체 화면 · F11",
                             window.is_fullscreen(),
                             |_, w, _| w.toggle_fullscreen(),
                             cx,
@@ -2140,84 +2259,86 @@ fn main() {
     };
     let pipe_name = guard.pipe_name.clone();
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let state_path =
-            resolve_data_dir(exe_dir.as_deref(), local_app_data.as_deref()).join("state.json");
-        let saved_state = load_window_state(&state_path);
-        let win_w = saved_state.width.clamp(640.0, 3840.0);
-        let win_h = saved_state.height.clamp(480.0, 2160.0);
+    gpui_platform::application()
+        .with_assets(assets::EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            let state_path =
+                resolve_data_dir(exe_dir.as_deref(), local_app_data.as_deref()).join("state.json");
+            let saved_state = load_window_state(&state_path);
+            let win_w = saved_state.width.clamp(640.0, 3840.0);
+            let win_h = saved_state.height.clamp(480.0, 2160.0);
 
-        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("k-viewer")),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            ..Default::default()
-        };
-        let initial_path = cli.file_path.clone();
-        let verify_mode = cli.m2_verify;
-        let report_path = cli.report_path.clone();
-        let pipe_name = pipe_name.clone();
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("k-viewer")),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            };
+            let initial_path = cli.file_path.clone();
+            let verify_mode = cli.m2_verify;
+            let report_path = cli.report_path.clone();
+            let pipe_name = pipe_name.clone();
 
-        let mut guard_slot = Some(guard);
-        cx.open_window(options, move |window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
-            let taken_guard = guard_slot.take();
-            let view: Entity<KViewerApp> = cx.new(|_| {
-                KViewerApp::new(
-                    focus,
-                    initial_path,
-                    pipe_name,
-                    taken_guard,
-                    verify_mode,
-                    report_path,
-                    start_instant,
-                )
-            });
-
-            // Save progress and window state cleanly on close.
-            let view_for_close = view.clone();
-            window.on_window_should_close(cx, move |w, cx| {
-                view_for_close.update(cx, |app, _| {
-                    app.save_active_progress_now();
-                    app.save_window_state_now(w);
+            let mut guard_slot = Some(guard);
+            cx.open_window(options, move |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                let taken_guard = guard_slot.take();
+                let view: Entity<KViewerApp> = cx.new(|_| {
+                    KViewerApp::new(
+                        focus,
+                        initial_path,
+                        pipe_name,
+                        taken_guard,
+                        verify_mode,
+                        report_path,
+                        start_instant,
+                    )
                 });
-                true
-            });
 
-            // Poll incoming IPC paths from secondary instances every 120ms.
-            let view_for_ipc = view.clone();
-            let win_handle = window.window_handle();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(120))
-                        .await;
-                    while let Ok(path) = ipc_rx.try_recv() {
-                        let _ = cx.update_window(win_handle, |_, w, cx| {
-                            w.activate_window();
-                            view_for_ipc.update(cx, |app, cx| {
-                                if !path.as_os_str().is_empty() {
-                                    app.open_or_focus_tab(&path, None);
-                                }
-                                cx.notify();
+                // Save progress and window state cleanly on close.
+                let view_for_close = view.clone();
+                window.on_window_should_close(cx, move |w, cx| {
+                    view_for_close.update(cx, |app, _| {
+                        app.save_active_progress_now();
+                        app.save_window_state_now(w);
+                    });
+                    true
+                });
+
+                // Poll incoming IPC paths from secondary instances every 120ms.
+                let view_for_ipc = view.clone();
+                let win_handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        while let Ok(path) = ipc_rx.try_recv() {
+                            let _ = cx.update_window(win_handle, |_, w, cx| {
+                                w.activate_window();
+                                view_for_ipc.update(cx, |app, cx| {
+                                    if !path.as_os_str().is_empty() {
+                                        app.open_or_focus_tab(&path, None);
+                                    }
+                                    cx.notify();
+                                });
                             });
-                        });
+                        }
                     }
-                }
+                })
+                .detach();
+
+                view
             })
             .detach();
-
-            view
-        })
-        .detach();
-    });
+        });
 }

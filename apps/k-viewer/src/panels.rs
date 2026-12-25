@@ -1,6 +1,7 @@
 //! Overlay Left Panel (`폴더`/`최근`/`목차`) and Overlay Right Settings Panel (`서체·보기`/`색상`/`조작·문서`).
 //! Both panels float over the reading stage without reflowing body text (D8 / T23).
 
+use crate::assets::{IconName, render_icon};
 use crate::{
     KViewerApp, LeftPanelTab, SettingsTab, hex_to_hsla, is_recommended_korean_font, theme_accent,
     theme_bar_bg,
@@ -292,15 +293,23 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                         .text_color(heading)
                         .child("탐색"),
                 )
-                .child(small_btn(
-                    "lp-close",
-                    "×",
-                    false,
-                    ink,
-                    accent,
-                    |this, _, _| this.left_panel_open = false,
-                    cx,
-                )),
+                .child(
+                    div()
+                        .id("lp-close")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.left_panel_open = false;
+                            cx.notify();
+                        }))
+                        .child(render_icon(IconName::Close, 14.0, ink)),
+                ),
         )
         .child(
             div()
@@ -1189,15 +1198,23 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         .text_color(heading)
                         .child("독서 설정"),
                 )
-                .child(small_btn(
-                    "rp-close",
-                    "×",
-                    false,
-                    ink,
-                    accent,
-                    |this, w, _| this.close_settings(w),
-                    cx,
-                )),
+                .child(
+                    div()
+                        .id("rp-close")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.close_settings(w);
+                            cx.notify();
+                        }))
+                        .child(render_icon(IconName::Close, 14.0, ink)),
+                ),
         )
         .child(
             div()
