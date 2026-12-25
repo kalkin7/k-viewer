@@ -129,6 +129,31 @@ pub fn normalize_text(raw: &str) -> String {
     stripped.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Decode a probe slice with `last = false` so an incomplete multibyte character
+/// split at the 64 KiB sample boundary is not treated as an encoding error.
+fn decode_probe_non_eof(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> (String, bool) {
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let max_len = decoder
+        .max_utf8_buffer_length(bytes.len())
+        .unwrap_or(bytes.len() * 3 + 16)
+        .max(16);
+    let mut out = String::with_capacity(max_len);
+    let mut src = bytes;
+    let mut had_err = false;
+    loop {
+        let (res, read, err) = decoder.decode_to_string(src, &mut out, false);
+        had_err |= err;
+        src = &src[read..];
+        match res {
+            encoding_rs::CoderResult::InputEmpty => break,
+            encoding_rs::CoderResult::OutputFull => {
+                out.reserve(out.capacity().max(1024));
+            }
+        }
+    }
+    (out, had_err)
+}
+
 /// Detect TXT encoding using BOM -> strict UTF-8 -> BOM-less UTF-16 heuristic -> CP949 (R03).
 pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
     if sample.is_empty() {
@@ -141,7 +166,7 @@ pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
 
     // 1. BOM check
     if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let (_, had_err) = UTF_8.decode_without_bom_handling(&sample[3..]);
+        let (_, had_err) = decode_probe_non_eof(UTF_8, &sample[3..]);
         return DetectionResult {
             encoding: TextEncoding::Utf8Bom,
             confident: !had_err,
@@ -185,9 +210,10 @@ pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
     }
 
     // 3. BOM-less UTF-16 heuristic via even/odd NUL byte distribution.
-    if sample.len() >= 4 {
+    let even_sample = &sample[..sample.len() & !1];
+    if even_sample.len() >= 4 {
         let (mut even_nul, mut odd_nul) = (0usize, 0usize);
-        for (i, &b) in sample.iter().enumerate() {
+        for (i, &b) in even_sample.iter().enumerate() {
             if b == 0 {
                 if i % 2 == 0 {
                     even_nul += 1;
@@ -196,9 +222,9 @@ pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
                 }
             }
         }
-        let pairs = sample.len() / 2;
+        let pairs = even_sample.len() / 2;
         if odd_nul > pairs / 4 && even_nul == 0 {
-            let (_, had_err) = UTF_16LE.decode_without_bom_handling(sample);
+            let (_, had_err) = decode_probe_non_eof(UTF_16LE, even_sample);
             if !had_err {
                 return DetectionResult {
                     encoding: TextEncoding::Utf16Le,
@@ -207,7 +233,7 @@ pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
                 };
             }
         } else if even_nul > pairs / 4 && odd_nul == 0 {
-            let (_, had_err) = UTF_16BE.decode_without_bom_handling(sample);
+            let (_, had_err) = decode_probe_non_eof(UTF_16BE, even_sample);
             if !had_err {
                 return DetectionResult {
                     encoding: TextEncoding::Utf16Be,
@@ -219,7 +245,7 @@ pub fn detect_encoding(sample: &[u8]) -> DetectionResult {
     }
 
     // 4. Korean-priority CP949 (encoding_rs::EUC_KR).
-    let (decoded, had_err) = EUC_KR.decode_without_bom_handling(sample);
+    let (decoded, had_err) = decode_probe_non_eof(EUC_KR, sample);
     let has_cjk_or_hangul = decoded.chars().any(|c| {
         ('\u{AC00}'..='\u{D7A3}').contains(&c)
             || ('\u{3130}'..='\u{318F}').contains(&c)
@@ -584,5 +610,41 @@ mod tests {
         assert!(doc.line_index.len() >= 3); // 0, 64, 128, 192
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t01_sample_boundary_split_in_cp949_and_utf8_bom_is_confident() {
+        // 1. CP949: include Hangul in the sample and place a 2-byte Hangul character at byte 65535.
+        let (hangul_cp949, _, had_err) = EUC_KR.encode("가나다라");
+        assert!(!had_err);
+        let mut cp949_buf = hangul_cp949.to_vec();
+        cp949_buf.resize(DETECT_SAMPLE_BYTES - 1, b'a');
+        cp949_buf.extend_from_slice(&hangul_cp949);
+        cp949_buf.extend_from_slice(b"\n");
+        let doc_cp949 = decode_txt_bytes(&cp949_buf, "split_cp949.txt", None).expect("cp949");
+        assert_eq!(doc_cp949.encoding, TextEncoding::Cp949);
+        assert!(doc_cp949.detection.confident);
+        assert!(!doc_cp949.detection.had_replacement);
+        assert!(!doc_cp949.text.contains('\u{FFFD}'));
+        assert!(doc_cp949.text.contains("가나다라"));
+
+        // 2. UTF-8 BOM: place a 3-byte Hangul character starting at byte 65535.
+        let mut utf8_bom_buf = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom_buf.resize(DETECT_SAMPLE_BYTES - 1, b'a');
+        utf8_bom_buf.extend_from_slice("가나다라".as_bytes());
+        let doc_bom = decode_txt_bytes(&utf8_bom_buf, "split_bom.txt", None).expect("utf8_bom");
+        assert_eq!(doc_bom.encoding, TextEncoding::Utf8Bom);
+        assert!(doc_bom.detection.confident);
+        assert!(!doc_bom.detection.had_replacement);
+        assert!(!doc_bom.text.contains('\u{FFFD}'));
+
+        // 3. Genuine truncated CP949 lead byte at EOF must still trigger warning via stream_decode.
+        let (truncated_cow, _, _) = EUC_KR.encode("가나다");
+        let mut truncated_eof = truncated_cow.into_owned();
+        truncated_eof.push(0xBD);
+        let doc_bad = decode_txt_bytes(&truncated_eof, "truncated.txt", None).expect("truncated");
+        assert_eq!(doc_bad.encoding, TextEncoding::Cp949);
+        assert!(!doc_bad.detection.confident);
+        assert!(doc_bad.detection.had_replacement);
     }
 }
