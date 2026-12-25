@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/reader-core",
+    "crates/formats",
+    "crates/layout",
+    "crates/store",
+    "apps/k-viewer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+unicode-segmentation = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+reader-core = { path = "crates/reader-core" }
+formats = { path = "crates/formats" }
+layout = { path = "crates/layout" }
+store = { path = "crates/store" }
