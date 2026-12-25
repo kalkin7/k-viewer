@@ -81,6 +81,19 @@
         "type": "array",
         "items": { "type": "string" }
       }
+    },
+    "slots": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["name", "view", "font", "theme"],
+        "properties": {
+          "name": { "type": "string" },
+          "view": { "$ref": "#/properties/view" },
+          "font": { "$ref": "#/properties/font" },
+          "theme": { "$ref": "#/properties/theme" }
+        }
+      }
     }
   }
 }

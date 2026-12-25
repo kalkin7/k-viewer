@@ -1,7 +1,10 @@
 //! Overlay Left Panel (`폴더`/`최근`/`목차`) and Overlay Right Settings Panel (`서체·보기`/`색상`/`조작·문서`).
 //! Both panels float over the reading stage without reflowing body text (D8 / T23).
 
-use crate::{KViewerApp, LeftPanelTab, SettingsTab, hex_to_hsla, theme_accent, theme_bar_bg};
+use crate::{
+    KViewerApp, LeftPanelTab, SettingsTab, hex_to_hsla, is_recommended_korean_font, theme_accent,
+    theme_bar_bg,
+};
 use gpui::{
     Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
@@ -359,7 +362,20 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
         SettingsTab::Typo => {
             let f = &app.settings.font;
             let v = &app.settings.view;
-            div()
+            let total_fonts = app.installed_fonts.len();
+            let filtered_fonts: Vec<String> = app
+                .installed_fonts
+                .iter()
+                .filter(|name| !app.font_filter_korean_only || is_recommended_korean_font(name))
+                .cloned()
+                .collect();
+            let display_fonts = if filtered_fonts.is_empty() {
+                app.installed_fonts.clone()
+            } else {
+                filtered_fonts
+            };
+
+            let mut col = div()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -370,7 +386,9 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         .bg(bg)
                         .border_1()
                         .border_color(line)
-                        .text_xs()
+                        .font_family(app.resolved_font.clone())
+                        .font_weight(FontWeight(f.weight as f32))
+                        .text_base()
                         .text_color(ink)
                         .child("가나다라마바사 · “괜찮아요?” 漢字 ABC 123"),
                 )
@@ -391,7 +409,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     v.mode == ViewMode::Single,
                                     ink,
                                     accent,
-                                    |this, _, _| this.set_view_mode(ViewMode::Single),
+                                    |this, _, _| {
+                                        this.set_view_mode(ViewMode::Single);
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 ))
                                 .child(small_btn(
@@ -400,7 +421,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     v.mode == ViewMode::Spread,
                                     ink,
                                     accent,
-                                    |this, _, _| this.set_view_mode(ViewMode::Spread),
+                                    |this, _, _| {
+                                        this.set_view_mode(ViewMode::Spread);
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 ))
                                 .child(small_btn(
@@ -409,7 +433,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     v.mode == ViewMode::Scroll,
                                     ink,
                                     accent,
-                                    |this, _, _| this.set_view_mode(ViewMode::Scroll),
+                                    |this, _, _| {
+                                        this.set_view_mode(ViewMode::Scroll);
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 )),
                         ),
@@ -431,7 +458,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     v.alignment == TextAlignment::Left,
                                     ink,
                                     accent,
-                                    |this, _, _| this.settings.view.alignment = TextAlignment::Left,
+                                    |this, _, _| {
+                                        this.settings.view.alignment = TextAlignment::Left;
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 ))
                                 .child(small_btn(
@@ -441,7 +471,8 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     ink,
                                     accent,
                                     |this, _, _| {
-                                        this.settings.view.alignment = TextAlignment::Justify
+                                        this.settings.view.alignment = TextAlignment::Justify;
+                                        this.persist_settings_now();
                                     },
                                     cx,
                                 )),
@@ -452,33 +483,167 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .text_xs()
                         .child(div().text_color(muted).child("글꼴"))
+                        .child(small_btn(
+                            "st-font-toggle",
+                            format!(
+                                "{} {}",
+                                f.family,
+                                if app.font_picker_open { "▴" } else { "▾" }
+                            ),
+                            app.font_picker_open,
+                            ink,
+                            accent,
+                            |this, _, _| this.font_picker_open = !this.font_picker_open,
+                            cx,
+                        )),
+                );
+
+            if app.font_picker_open {
+                let mut list = div()
+                    .id("font-list")
+                    .h(px(196.0))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .rounded_md()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(line)
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for (i, name) in display_fonts.into_iter().enumerate() {
+                    let selected = app.settings.font.family.eq_ignore_ascii_case(&name);
+                    let font_for_click = name.clone();
+                    list = list.child(
+                        div()
+                            .id(("font-item", i))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                Hsla { a: 0.18, ..accent }
+                            } else {
+                                Hsla { a: 0.0, ..ink }
+                            })
+                            .text_xs()
+                            .text_color(if selected { accent } else { ink })
+                            .hover(|s| s.bg(Hsla { a: 0.10, ..accent }))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.settings.font.family = font_for_click.clone();
+                                this.ensure_font_resolved(w);
+                                this.persist_settings_now();
+                                cx.notify();
+                            }))
+                            .child(name),
+                    );
+                }
+
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
                                 .gap_1()
                                 .child(small_btn(
-                                    "st-f-batang",
-                                    "바탕",
-                                    f.family == "바탕",
+                                    "ft-kr",
+                                    "추천 한글",
+                                    app.font_filter_korean_only,
                                     ink,
                                     accent,
-                                    |this, w, _| {
-                                        this.settings.font.family = "바탕".into();
-                                        this.ensure_font_resolved(w);
+                                    |this, _, _| this.font_filter_korean_only = true,
+                                    cx,
+                                ))
+                                .child(small_btn(
+                                    "ft-all",
+                                    format!("전체 ({total_fonts}종)"),
+                                    !app.font_filter_korean_only,
+                                    ink,
+                                    accent,
+                                    |this, _, _| this.font_filter_korean_only = false,
+                                    cx,
+                                )),
+                        )
+                        .child(list),
+                );
+            }
+
+            let cur_w = f.weight;
+            col = col
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(muted).child("굵기"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(small_btn(
+                                    "fw-300",
+                                    "300",
+                                    cur_w == 300,
+                                    ink,
+                                    accent,
+                                    |this, _, _| {
+                                        this.settings.font.weight = 300;
+                                        this.persist_settings_now();
                                     },
                                     cx,
                                 ))
                                 .child(small_btn(
-                                    "st-f-malgun",
-                                    "맑은 고딕",
-                                    f.family == "맑은 고딕",
+                                    "fw-400",
+                                    "400",
+                                    cur_w == 400,
                                     ink,
                                     accent,
-                                    |this, w, _| {
-                                        this.settings.font.family = "맑은 고딕".into();
-                                        this.ensure_font_resolved(w);
+                                    |this, _, _| {
+                                        this.settings.font.weight = 400;
+                                        this.persist_settings_now();
+                                    },
+                                    cx,
+                                ))
+                                .child(small_btn(
+                                    "fw-500",
+                                    "500",
+                                    cur_w == 500,
+                                    ink,
+                                    accent,
+                                    |this, _, _| {
+                                        this.settings.font.weight = 500;
+                                        this.persist_settings_now();
+                                    },
+                                    cx,
+                                ))
+                                .child(small_btn(
+                                    "fw-600",
+                                    "600",
+                                    cur_w == 600,
+                                    ink,
+                                    accent,
+                                    |this, _, _| {
+                                        this.settings.font.weight = 600;
+                                        this.persist_settings_now();
+                                    },
+                                    cx,
+                                ))
+                                .child(small_btn(
+                                    "fw-700",
+                                    "700",
+                                    cur_w == 700,
+                                    ink,
+                                    accent,
+                                    |this, _, _| {
+                                        this.settings.font.weight = 700;
+                                        this.persist_settings_now();
                                     },
                                     cx,
                                 )),
@@ -501,7 +666,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     f.wrap == WrapPolicy::Word,
                                     ink,
                                     accent,
-                                    |this, _, _| this.settings.font.wrap = WrapPolicy::Word,
+                                    |this, _, _| {
+                                        this.settings.font.wrap = WrapPolicy::Word;
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 ))
                                 .child(small_btn(
@@ -510,7 +678,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     f.wrap == WrapPolicy::Grapheme,
                                     ink,
                                     accent,
-                                    |this, _, _| this.settings.font.wrap = WrapPolicy::Grapheme,
+                                    |this, _, _| {
+                                        this.settings.font.wrap = WrapPolicy::Grapheme;
+                                        this.persist_settings_now();
+                                    },
                                     cx,
                                 )),
                         ),
@@ -522,8 +693,14 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     ink,
                     muted,
                     accent,
-                    |this, _, _| this.adjust_font_size(-1.0),
-                    |this, _, _| this.adjust_font_size(1.0),
+                    |this, _, _| {
+                        this.adjust_font_size(-1.0);
+                        this.persist_settings_now();
+                    },
+                    |this, _, _| {
+                        this.adjust_font_size(1.0);
+                        this.persist_settings_now();
+                    },
                     cx,
                 ))
                 .child(stepper_row(
@@ -535,15 +712,15 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     accent,
                     |this, _, _| {
                         this.settings.font.line_height =
-                            ((this.settings.font.line_height - 0.1) * 10.0).round() / 10.0;
-                        this.settings.font.line_height =
-                            this.settings.font.line_height.clamp(1.1, 2.5);
+                            (((this.settings.font.line_height - 0.1) * 10.0).round() / 10.0)
+                                .clamp(1.1, 2.5);
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         this.settings.font.line_height =
-                            ((this.settings.font.line_height + 0.1) * 10.0).round() / 10.0;
-                        this.settings.font.line_height =
-                            this.settings.font.line_height.clamp(1.1, 2.5);
+                            (((this.settings.font.line_height + 0.1) * 10.0).round() / 10.0)
+                                .clamp(1.1, 2.5);
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -556,15 +733,15 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     accent,
                     |this, _, _| {
                         this.settings.font.letter_px =
-                            ((this.settings.font.letter_px - 0.2) * 10.0).round() / 10.0;
-                        this.settings.font.letter_px =
-                            this.settings.font.letter_px.clamp(-1.0, 5.0);
+                            (((this.settings.font.letter_px - 0.2) * 10.0).round() / 10.0)
+                                .clamp(-1.0, 5.0);
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         this.settings.font.letter_px =
-                            ((this.settings.font.letter_px + 0.2) * 10.0).round() / 10.0;
-                        this.settings.font.letter_px =
-                            this.settings.font.letter_px.clamp(-1.0, 5.0);
+                            (((this.settings.font.letter_px + 0.2) * 10.0).round() / 10.0)
+                                .clamp(-1.0, 5.0);
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -577,15 +754,15 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     accent,
                     |this, _, _| {
                         this.settings.font.paragraph_em =
-                            ((this.settings.font.paragraph_em - 0.1) * 10.0).round() / 10.0;
-                        this.settings.font.paragraph_em =
-                            this.settings.font.paragraph_em.clamp(0.0, 2.0);
+                            (((this.settings.font.paragraph_em - 0.1) * 10.0).round() / 10.0)
+                                .clamp(0.0, 2.0);
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         this.settings.font.paragraph_em =
-                            ((this.settings.font.paragraph_em + 0.1) * 10.0).round() / 10.0;
-                        this.settings.font.paragraph_em =
-                            this.settings.font.paragraph_em.clamp(0.0, 2.0);
+                            (((this.settings.font.paragraph_em + 0.1) * 10.0).round() / 10.0)
+                                .clamp(0.0, 2.0);
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -598,13 +775,15 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     accent,
                     |this, _, _| {
                         this.settings.font.indent_em =
-                            ((this.settings.font.indent_em - 0.5) * 10.0).round() / 10.0;
-                        this.settings.font.indent_em = this.settings.font.indent_em.clamp(0.0, 3.0);
+                            (((this.settings.font.indent_em - 0.5) * 10.0).round() / 10.0)
+                                .clamp(0.0, 3.0);
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         this.settings.font.indent_em =
-                            ((this.settings.font.indent_em + 0.5) * 10.0).round() / 10.0;
-                        this.settings.font.indent_em = this.settings.font.indent_em.clamp(0.0, 3.0);
+                            (((this.settings.font.indent_em + 0.5) * 10.0).round() / 10.0)
+                                .clamp(0.0, 3.0);
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -619,11 +798,13 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         let m = (this.settings.view.margin_px[1] - 8.0).clamp(0.0, 120.0);
                         this.settings.view.margin_px[1] = m;
                         this.settings.view.margin_px[3] = m;
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         let m = (this.settings.view.margin_px[1] + 8.0).clamp(0.0, 120.0);
                         this.settings.view.margin_px[1] = m;
                         this.settings.view.margin_px[3] = m;
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -637,10 +818,12 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     |this, _, _| {
                         this.settings.view.max_column_px =
                             (this.settings.view.max_column_px - 40.0).clamp(400.0, 1200.0);
+                        this.persist_settings_now();
                     },
                     |this, _, _| {
                         this.settings.view.max_column_px =
                             (this.settings.view.max_column_px + 40.0).clamp(400.0, 1200.0);
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -657,9 +840,11 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         this.settings.view.margin_px = d.view.margin_px;
                         this.settings.view.alignment = d.view.alignment;
                         this.ensure_font_resolved(w);
+                        this.persist_settings_now();
                     },
                     cx,
-                ))
+                ));
+            col
         }
         SettingsTab::Colors => {
             let ratio = wcag_contrast_ratio(&colors.background, &colors.text);
@@ -678,7 +863,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             app.settings.theme.preset == ThemePreset::Paper,
                             ink,
                             accent,
-                            |this, _, _| this.settings.theme.preset = ThemePreset::Paper,
+                            |this, _, _| {
+                                this.settings.theme.preset = ThemePreset::Paper;
+                                this.persist_settings_now();
+                            },
                             cx,
                         ))
                         .child(small_btn(
@@ -687,7 +875,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             app.settings.theme.preset == ThemePreset::Light,
                             ink,
                             accent,
-                            |this, _, _| this.settings.theme.preset = ThemePreset::Light,
+                            |this, _, _| {
+                                this.settings.theme.preset = ThemePreset::Light;
+                                this.persist_settings_now();
+                            },
                             cx,
                         ))
                         .child(small_btn(
@@ -696,7 +887,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             app.settings.theme.preset == ThemePreset::Dark,
                             ink,
                             accent,
-                            |this, _, _| this.settings.theme.preset = ThemePreset::Dark,
+                            |this, _, _| {
+                                this.settings.theme.preset = ThemePreset::Dark;
+                                this.persist_settings_now();
+                            },
                             cx,
                         )),
                 )
@@ -737,6 +931,7 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     |this, _, _| {
                         this.settings.theme.preset = ThemePreset::Paper;
                         this.settings.theme.custom = ThemeColors::paper();
+                        this.persist_settings_now();
                     },
                     cx,
                 ))
@@ -750,10 +945,99 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                 MouseZoneAction::ToggleTools => MouseZoneAction::None,
                 MouseZoneAction::None => MouseZoneAction::PrevScreen,
             };
+
+            let mut slots_col = div().flex().flex_col().gap_2();
+            for slot_id in ["1", "2", "3"] {
+                let summary = app
+                    .settings
+                    .slots
+                    .get(slot_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "비어 있음".to_string());
+                let has_slot = app.settings.slots.contains_key(slot_id);
+                let sid_save = slot_id;
+                let sid_load = slot_id;
+                let sid_del = slot_id;
+                let mut actions = div().flex().gap_1();
+                if has_slot {
+                    actions = actions.child(small_btn(
+                        format!("slot-load-{slot_id}"),
+                        "불러오기",
+                        true,
+                        ink,
+                        accent,
+                        move |this, w, _| this.load_slot(sid_load, w),
+                        cx,
+                    ));
+                }
+                actions = actions.child(small_btn(
+                    format!("slot-save-{slot_id}"),
+                    "저장",
+                    false,
+                    ink,
+                    accent,
+                    move |this, _, _| this.save_slot(sid_save),
+                    cx,
+                ));
+                if has_slot {
+                    actions = actions.child(small_btn(
+                        format!("slot-del-{slot_id}"),
+                        "×",
+                        false,
+                        muted,
+                        accent,
+                        move |this, _, _| this.clear_slot(sid_del),
+                        cx,
+                    ));
+                }
+                slots_col = slots_col.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(line)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(heading)
+                                        .child(format!("슬롯 {slot_id}")),
+                                )
+                                .child(actions),
+                        )
+                        .child(div().text_xs().text_color(muted).child(summary)),
+                );
+            }
+
             div()
                 .flex()
                 .flex_col()
                 .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child("설정 저장 슬롯"),
+                )
+                .child(slots_col)
+                .child(
+                    div()
+                        .mt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child("마우스 클릭 영역"),
+                )
                 .child(
                     div()
                         .flex()
@@ -767,7 +1051,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             false,
                             ink,
                             accent,
-                            move |this, _, _| this.settings.mouse.left_zone = next_zone(left_z),
+                            move |this, _, _| {
+                                this.settings.mouse.left_zone = next_zone(left_z);
+                                this.persist_settings_now();
+                            },
                             cx,
                         )),
                 )
@@ -784,7 +1071,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             false,
                             ink,
                             accent,
-                            move |this, _, _| this.settings.mouse.right_zone = next_zone(right_z),
+                            move |this, _, _| {
+                                this.settings.mouse.right_zone = next_zone(right_z);
+                                this.persist_settings_now();
+                            },
                             cx,
                         )),
                 )
@@ -803,6 +1093,7 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                                     &mut this.settings.mouse.left_zone,
                                     &mut this.settings.mouse.right_zone,
                                 );
+                                this.persist_settings_now();
                             },
                             cx,
                         ))
@@ -815,6 +1106,7 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             |this, _, _| {
                                 this.settings.mouse.left_zone = MouseZoneAction::PrevScreen;
                                 this.settings.mouse.right_zone = MouseZoneAction::NextScreen;
+                                this.persist_settings_now();
                             },
                             cx,
                         )),
@@ -903,7 +1195,7 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     false,
                     ink,
                     accent,
-                    |this, w, _| this.close_settings(true, w),
+                    |this, w, _| this.close_settings(w),
                     cx,
                 )),
         )
@@ -961,21 +1253,21 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                 .justify_end()
                 .gap_2()
                 .child(small_btn(
-                    "rp-cancel",
-                    "취소",
+                    "rp-revert",
+                    "되돌리기",
                     false,
                     ink,
                     accent,
-                    |this, w, _| this.close_settings(true, w),
+                    |this, w, _| this.revert_settings_snapshot(w),
                     cx,
                 ))
                 .child(small_btn(
-                    "rp-apply",
-                    "적용",
+                    "rp-done",
+                    "닫기",
                     true,
                     ink,
                     accent,
-                    |this, w, _| this.close_settings(false, w),
+                    |this, w, _| this.close_settings(w),
                     cx,
                 )),
         )

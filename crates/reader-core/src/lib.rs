@@ -326,6 +326,14 @@ impl Default for MouseSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsSlot {
+    pub name: String,
+    pub view: ViewSettings,
+    pub font: FontSettings,
+    pub theme: ThemeSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
@@ -335,6 +343,7 @@ pub struct Settings {
     pub text: TextSettings,
     pub mouse: MouseSettings,
     pub keys: BTreeMap<String, Vec<String>>,
+    pub slots: BTreeMap<String, SettingsSlot>,
 }
 
 impl Default for Settings {
@@ -347,6 +356,7 @@ impl Default for Settings {
             text: TextSettings::default(),
             mouse: MouseSettings::default(),
             keys: default_keybindings(),
+            slots: BTreeMap::new(),
         }
     }
 }
@@ -740,6 +750,30 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_slots_round_trip_and_default_empty() {
+        let minimal = r#"{"schema_version": 1}"#;
+        let parsed: Settings = serde_json::from_str(minimal).expect("minimal parse");
+        assert!(parsed.slots.is_empty());
+
+        let mut s = Settings::default();
+        s.slots.insert(
+            "1".into(),
+            SettingsSlot {
+                name: "야간 · 맑은 고딕 22px".into(),
+                view: s.view.clone(),
+                font: s.font.clone(),
+                theme: s.theme.clone(),
+            },
+        );
+        let json = serde_json::to_string(&s).expect("serialize");
+        let back: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.slots.get("1").expect("slot 1").name,
+            "야간 · 맑은 고딕 22px"
+        );
+    }
 
     #[test]
     fn anchor_uses_utf8_byte_offsets_for_hangul() {

@@ -3,6 +3,11 @@
 ## M2 공통 조판과 위치 (완료 · 2026-12-26)
 
 ### 완료한 항목
+- **M2.1 설정 UX 개선 (2026-12-26)**:
+  - 즉시 적용·저장 모델로 전환 (바깥 클릭·`×`·`Esc`·`닫기` 시 변경 유지, 명시적 `되돌리기` 버튼으로 패널 열기 전 스냅샷 복구)
+  - 설정 저장 슬롯 3개(`settings.json`의 `slots`: 저장·불러오기·삭제)
+  - 설치된 Windows DirectWrite 전체 글꼴 열거·선택기(`추천 한글` / `전체 (N종)` 필터 + 굵기 `300`–`700` 선택 + 라이브 미리보기 글꼴 반영)
+  - 계획서 `R02a`/`R07` 및 `docs/settings.schema.json` 동기화
 - `crates/reader-core`: `Anchor` JSON 직렬화 및 `resolve_anchor_in_text`, `WindowState`, `wcag_contrast_ratio`, `natural_cmp`, `KeyCombo`/`KeyMap` 정규화 및 중복 키 충돌 검출
 - `crates/store`:
   - `settings.rs`: R07 `settings.json` 로드/병합/원자적 저장(미지 필드 보존, 손상 파일 미덮어쓰기, 외부 변경 충돌 감지, 설정만 초기화 `T15`/`T19`)

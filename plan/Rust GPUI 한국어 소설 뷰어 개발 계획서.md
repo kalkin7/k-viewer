@@ -83,7 +83,7 @@ Space는 hviewer·JoyViewer에서 자동 스크롤에 사용한다. k-viewer에�
 
 - 첫 화면은 설치 글꼴 하나와 시스템 대체 글꼴로 그린다. 글꼴 목록·굵기 열거는 설정 패널을 열 때 시작한다. 한글 가나다 보기와 현재 책의 짧은 문단을 함께 보여준다. 글꼴, 설치된 굵기, 크기, 자간, 행간, 문단 간격, 열 폭, 여백, 들여쓰기, 줄바꿈을 조절한다. 없는 굵기는 가장 가까운 지원값을 표시한다.
 - 밝게(#FAFAFA / #262626), 종이색, 어둡게(#202225 / #CDD0D3)와 사용자 테마를 둔다. 배경·본문·제목·보조 글자·링크·검색 일치·현재 일치 배경과 일치 글자색을 개별 지정한다. 선택기와 #RRGGBB 입력을 제공한다. 본문과 배경 대비가 낮으면 미리보기에서 안내하되 강제로 색을 바꾸지 않는다.
-- 설정 조절은 현재 문장으로 즉시 미리 본다. 적용 시 저장하고 취소 또는 Esc로 원래 값과 위치를 복구한다. 글꼴·색상은 각각 초기화할 수 있어야 한다. 색상만 바꾸면 페이지 경계와 진행률은 그대로다.
+- 설정 조절은 현재 문장에 즉시 적용·저장된다. 바깥 클릭·`×`·`Esc`·`닫기`로 패널을 닫아도 변경 내용이 유지되며, 명시적 `되돌리기` 버튼으로 패널을 열기 전 값과 위치를 복구할 수 있다. `settings.json`의 `slots`(슬롯 1–3)로 보기·서체·테마 조합을 저장·불러오기·삭제할 수 있다. 글꼴 목록·굵기는 설정 패널을 열 때 설치된 Windows 글꼴 전체를 열거해 추천 한글/전체 필터로 제공한다. 글꼴·색상은 각각 초기화할 수 있어야 한다. 색상만 바꾸면 페이지 경계와 진행률은 그대로다.
 - 화면 확대 이미지를 반복 사용하지 않는다. 모니터 이동 후 물리 해상도에 맞춰 글리프 캐시를 갱신하고 줄 기준선이 프레임마다 흔들리지 않게 한다. 페이지 넘김은 새 화면이 준비되는 즉시 한 프레임에 교체한다. 대기 중에는 기존 화면을 유지하며 슬라이드·페이드·종이 넘김 효과를 넣지 않는다. 휠·터치패드의 소수 이동량을 누적하고 반대 입력 시 남은 관성을 취소한다.
 
 #### R02b 마우스와 표시 모드
@@ -148,7 +148,7 @@ Space는 hviewer·JoyViewer에서 자동 스크롤에 사용한다. k-viewer에�
 
 - view.chrome은 normal 또는 focus, view.alignment는 left 또는 justify다. mouse.left_zone과 mouse.right_zone은 prev_screen, next_screen, toggle_tools, none 중 하나다. 초기 설정은 예시와 같다. keys.toggle_focus는 표시 모드 전환, keys.toggle_tools는 도구 고정 전환이며 후자의 기본값은 빈 배열이다. 이전 설정 파일에 새 필드가 없어도 기본값을 채우고 나머지 값은 유지한다.
 - mode는 single, spread, scroll 중 하나다. margin_px는 위·오른쪽·아래·왼쪽 순서다. wrap은 word 또는 grapheme, preset은 light, paper, dark, custom이다. 개별 색상을 편집하면 현재 팔레트를 복사해 custom으로 전환한다.
-- 첫 실행에는 전체 기본 설정을 생성한다. 예시에서 빠진 키는 기본값을 상속하고 빈 배열은 해당 명령의 키를 해제한다. keys에는 위 표 순서대로 open, open_folder, recent, copy, close_tab, next_tab, prev_tab, prev_screen, next_screen, up, down, home, end, prev_chapter, next_chapter, next_bookmark, prev_bookmark, font_up, font_down, font_reset, single, spread, scroll, find, find_next, find_prev, bookmark, toc, settings, toggle_focus, toggle_tools, back, fullscreen, cancel을 사용한다. 휠 배정은 같은 keys의 wheel_prev, wheel_next, size_wheel, line_wheel, letter_wheel에 둔다. 대소문자와 수식키 순서를 정규화한다. 동일 문맥의 중복은 명령 두 개를 표시하고 직전 유효 키 맵을 유지한다.
+- 첫 실행에는 전체 기본 설정을 생성한다. 선택적 `slots` 객체(`"1"`–`"3"`)에는 `name`, `view`, `font`, `theme`을 담아 사용자가 설정 프리셋을 저장·불러오기할 수 있다. 예시에서 빠진 키는 기본값을 상속하고 빈 배열은 해당 명령의 키를 해제한다. keys에는 위 표 순서대로 open, open_folder, recent, copy, close_tab, next_tab, prev_tab, prev_screen, next_screen, up, down, home, end, prev_chapter, next_chapter, next_bookmark, prev_bookmark, font_up, font_down, font_reset, single, spread, scroll, find, find_next, find_prev, bookmark, toc, settings, toggle_focus, toggle_tools, back, fullscreen, cancel을 사용한다. 휠 배정은 같은 keys의 wheel_prev, wheel_next, size_wheel, line_wheel, letter_wheel에 둔다. 대소문자와 수식키 순서를 정규화한다. 동일 문맥의 중복은 명령 두 개를 표시하고 직전 유효 키 맵을 유지한다.
 - settings.schema.json과 전체 기본값 예제를 함께 배포한다. 누락 필드에는 기본값을 채우고 미지 필드는 보존한다. 재로드 실패 시 기존 설정을 유지하고 오류 경로를 표시한다. 외부 변경이 있는 동안 앱에서 저장하면 충돌을 알리고 다시 읽기 또는 명시적 덮어쓰기를 선택하게 한다. 창 위치와 선택적 열린 탭 세션 메타데이터는 state.json에 별도로 기록한다. 종료 시 설정을 무조건 다시 쓰지 않는다. 독서 기록은 history.sqlite3에만 둔다.
 
 ## 문서와 화면을 연결하는 규칙

@@ -19,8 +19,8 @@ use layout::{
     layout_spread_page,
 };
 use reader_core::{
-    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, SectionId, Settings, ThemeColors,
-    ThemePreset, ViewMode, WindowState, parse_hex_color, resolve_anchor_in_text,
+    Action, Anchor, ChromeMode, KeyMap, MouseZoneAction, SectionId, Settings, SettingsSlot,
+    ThemeColors, ThemePreset, ViewMode, WindowState, parse_hex_color, resolve_anchor_in_text,
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -103,6 +103,51 @@ pub fn theme_accent(preset: ThemePreset) -> Hsla {
     }
 }
 
+pub fn is_recommended_korean_font(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "바탕",
+        "batang",
+        "맑은 고딕",
+        "malgun",
+        "궁서",
+        "gungsuh",
+        "굴림",
+        "gulim",
+        "돋움",
+        "dotum",
+        "나눔",
+        "nanum",
+        "ridi",
+        "리디",
+        "kopub",
+        "코펍",
+        "maruburi",
+        "마루부리",
+        "pretendard",
+        "noto serif",
+        "noto sans",
+        "hcr",
+        "함초롬",
+        "본명조",
+        "본고딕",
+        "spoqa",
+        "ibm plex",
+        "gowun",
+        "고운",
+        "d2coding",
+    ];
+    let lower = name.to_lowercase();
+    KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+fn collect_sorted_fonts(window: &Window) -> Vec<String> {
+    let mut raw = window.text_system().all_font_names();
+    raw.sort_by_key(|a| a.to_lowercase());
+    raw.dedup();
+    raw.sort_by_key(|a| (!is_recommended_korean_font(a), a.to_lowercase()));
+    raw
+}
+
 fn resolve_korean_font_name(requested: &str, available: &[String]) -> (String, bool) {
     let candidates: &[&str] = match requested {
         "바탕" | "Batang" => &["바탕", "Batang", "바탕체", "BatangChe"],
@@ -165,6 +210,9 @@ pub struct KViewerApp {
     saved_anchor_snapshot: Option<usize>,
     pub keymap: KeyMap,
     pub resolved_font: String,
+    pub installed_fonts: Vec<String>,
+    pub font_picker_open: bool,
+    pub font_filter_korean_only: bool,
     pub tabs: Vec<BookTab>,
     pub active_tab: usize,
     next_doc_id: u64,
@@ -272,6 +320,9 @@ impl KViewerApp {
             saved_anchor_snapshot: None,
             keymap,
             resolved_font: String::new(),
+            installed_fonts: Vec::new(),
+            font_picker_open: false,
+            font_filter_korean_only: true,
             tabs: Vec::new(),
             active_tab: 0,
             next_doc_id: 1,
@@ -636,37 +687,98 @@ impl KViewerApp {
         }
     }
 
-    fn open_settings(&mut self) {
+    fn open_settings(&mut self, window: &Window) {
         if self.settings_open {
             return;
+        }
+        if self.installed_fonts.is_empty() {
+            self.installed_fonts = collect_sorted_fonts(window);
         }
         self.saved_settings_snapshot = Some(self.settings.clone());
         self.saved_anchor_snapshot = self.active_tab_ref().map(|t| t.history.current_start());
         self.settings_open = true;
     }
 
-    pub fn close_settings(&mut self, revert: bool, window: &Window) {
-        if !self.settings_open {
-            return;
+    pub fn persist_settings_now(&mut self) {
+        self.save_settings_to_disk(false);
+    }
+
+    pub fn revert_settings_snapshot(&mut self, window: &Window) {
+        if let Some(prev) = self.saved_settings_snapshot.clone() {
+            self.settings = prev;
         }
-        if revert {
-            if let Some(prev) = self.saved_settings_snapshot.take() {
-                self.settings = prev;
-            }
-            if let (Some(off), Some(tab)) =
-                (self.saved_anchor_snapshot.take(), self.active_tab_mut())
-            {
-                tab.history.reset_to_offset(off);
-            }
-        } else {
-            self.saved_settings_snapshot = None;
-            self.saved_anchor_snapshot = None;
-            self.save_settings_to_disk(false);
+        if let (Some(off), Some(tab)) = (self.saved_anchor_snapshot, self.active_tab_mut()) {
+            tab.history.reset_to_offset(off);
         }
         let available = window.text_system().all_font_names();
         let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
         self.resolved_font = resolved;
+        self.save_settings_to_disk(false);
+        self.status_banner = Some("설정 패널을 열기 전 상태로 되돌렸습니다.".into());
+    }
+
+    pub fn close_settings(&mut self, window: &Window) {
+        if !self.settings_open {
+            return;
+        }
+        self.saved_settings_snapshot = None;
+        self.saved_anchor_snapshot = None;
+        self.font_picker_open = false;
+        self.save_settings_to_disk(false);
+        let available = window.text_system().all_font_names();
+        let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
+        self.resolved_font = resolved;
         self.settings_open = false;
+    }
+
+    fn slot_summary(&self) -> String {
+        let theme_name = match self.settings.theme.preset {
+            ThemePreset::Paper => "종이",
+            ThemePreset::Light => "밝게",
+            ThemePreset::Dark => "어둡게",
+            ThemePreset::Custom => "직접",
+        };
+        format!(
+            "{} · {} {:.0}px",
+            theme_name, self.settings.font.family, self.settings.font.size_px
+        )
+    }
+
+    pub fn save_slot(&mut self, slot_id: &str) {
+        let slot = SettingsSlot {
+            name: self.slot_summary(),
+            view: self.settings.view.clone(),
+            font: self.settings.font.clone(),
+            theme: self.settings.theme.clone(),
+        };
+        self.settings.slots.insert(slot_id.to_string(), slot);
+        self.save_settings_to_disk(false);
+        self.status_banner = Some(format!("슬롯 {slot_id}에 현재 설정을 저장했습니다."));
+    }
+
+    pub fn load_slot(&mut self, slot_id: &str, window: &Window) {
+        let Some(slot) = self.settings.slots.get(slot_id).cloned() else {
+            return;
+        };
+        let keep_anchor = self.active_tab_ref().map(|t| t.history.current_start());
+        self.settings.view = slot.view;
+        self.settings.font = slot.font;
+        self.settings.theme = slot.theme;
+        if let (Some(off), Some(tab)) = (keep_anchor, self.active_tab_mut()) {
+            tab.history.reset_to_offset(off);
+            tab.scroll_pixel_offset = 0.0;
+        }
+        let available = window.text_system().all_font_names();
+        let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
+        self.resolved_font = resolved;
+        self.save_settings_to_disk(false);
+        self.status_banner = Some(format!("슬롯 {slot_id} ({})를 불러왔습니다.", slot.name));
+    }
+
+    pub fn clear_slot(&mut self, slot_id: &str) {
+        self.settings.slots.remove(slot_id);
+        self.save_settings_to_disk(false);
+        self.status_banner = Some(format!("슬롯 {slot_id}을 비웠습니다."));
     }
 
     fn save_settings_to_disk(&mut self, force: bool) {
@@ -910,9 +1022,9 @@ impl KViewerApp {
             Action::ModeScroll => self.set_view_mode(ViewMode::Scroll),
             Action::ToggleSettings => {
                 if self.settings_open {
-                    self.close_settings(true, window);
+                    self.close_settings(window);
                 } else {
-                    self.open_settings();
+                    self.open_settings(window);
                 }
             }
             Action::ToggleToc => {
@@ -924,7 +1036,7 @@ impl KViewerApp {
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Cancel => {
                 if self.settings_open {
-                    self.close_settings(true, window);
+                    self.close_settings(window);
                 } else if self.left_panel_open {
                     self.left_panel_open = false;
                 } else if self.error_banner.is_some() || self.status_banner.is_some() {
@@ -1267,7 +1379,7 @@ impl KViewerApp {
                 cx.listener(|this, _, w, cx| {
                     if this.left_panel_open || this.settings_open {
                         if this.settings_open {
-                            this.close_settings(true, w);
+                            this.close_settings(w);
                         }
                         this.left_panel_open = false;
                         cx.notify();
@@ -1545,9 +1657,9 @@ impl Render for KViewerApp {
                         self.settings_open,
                         |t, w, _| {
                             if t.settings_open {
-                                t.close_settings(true, w);
+                                t.close_settings(w);
                             } else {
-                                t.open_settings();
+                                t.open_settings(w);
                             }
                         },
                         cx,
@@ -1737,7 +1849,7 @@ impl Render for KViewerApp {
                         cx.listener(|this, ev: &MouseUpEvent, w, cx| {
                             if this.left_panel_open || this.settings_open {
                                 if this.settings_open {
-                                    this.close_settings(true, w);
+                                    this.close_settings(w);
                                 }
                                 this.left_panel_open = false;
                                 this.drag_start = None;
