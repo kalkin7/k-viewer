@@ -31,13 +31,13 @@ use layout::{
     find_last_rich_page_start, layout_one_page, layout_rich_page, layout_spread_page,
 };
 use reader_core::{
-    Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyMap, MouseZoneAction,
-    NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings, SettingsSlot,
-    ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState, build_cleaned_text, command_label,
-    current_txt_chapter_index, default_keybindings, detect_txt_chapters, effective_keys_for,
-    format_keystroke_spec, format_zip_member_path, next_txt_chapter_offset, parse_hex_color,
-    parse_zip_member_path, prev_txt_chapter_offset, resolve_anchor_in_text, search_sections,
-    zip_txt_book_key,
+    Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyCombo, KeyMap,
+    MouseZoneAction, NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings,
+    SettingsSlot, StartupBehavior, ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState,
+    build_cleaned_text, command_label, current_txt_chapter_index, default_keybindings,
+    detect_txt_chapters, effective_keys_for, format_keystroke_spec, format_zip_member_path,
+    next_txt_chapter_offset, parse_hex_color, parse_zip_member_path, prev_txt_chapter_offset,
+    resolve_anchor_in_text, search_sections, zip_txt_book_key,
 };
 use search_input::SearchInput;
 use std::ops::Range;
@@ -574,6 +574,7 @@ pub struct KViewerApp {
     stage_width: f32,
     verify_mode: bool,
     bench_mode: bool,
+    restoring_session: bool,
     verify_report: Option<PathBuf>,
     ipc_pipe_name: String,
     _ipc_guard: Option<ipc::SingleInstanceGuard>,
@@ -725,6 +726,7 @@ impl KViewerApp {
             stage_width: 1180.0,
             verify_mode,
             bench_mode,
+            restoring_session: false,
             verify_report,
             ipc_pipe_name,
             _ipc_guard: ipc_guard,
@@ -736,6 +738,11 @@ impl KViewerApp {
         app.refresh_recent_lists();
         if let Some(p) = initial_path {
             app.open_or_focus_tab(&p, None);
+        } else if app.settings.startup == StartupBehavior::RestoreLast
+            && !verify_mode
+            && !bench_mode
+        {
+            app.restore_last_session();
         }
         app
     }
@@ -838,6 +845,7 @@ impl KViewerApp {
             self.save_active_progress_now();
             self.active_tab = idx;
             self.error_banner = None;
+            self.save_session_tabs_now();
             return;
         }
 
@@ -910,6 +918,7 @@ impl KViewerApp {
                 self.pending_hash_docs.push(doc_id);
             }
             self.refresh_bookmarks();
+            self.save_session_tabs_now();
             return;
         }
 
@@ -1024,6 +1033,7 @@ impl KViewerApp {
             self.pending_hash_docs.push(doc_id);
         }
         self.refresh_bookmarks();
+        self.save_session_tabs_now();
     }
 
     fn open_zip_member_by_ref(
@@ -1078,6 +1088,7 @@ impl KViewerApp {
             self.active_tab = idx;
             self.zip_picker = None;
             self.error_banner = None;
+            self.save_session_tabs_now();
             return;
         }
 
@@ -1200,6 +1211,7 @@ impl KViewerApp {
             self.pending_hash_docs.push(doc_id);
         }
         self.refresh_bookmarks();
+        self.save_session_tabs_now();
     }
 
     pub fn open_zip_picker_for_active_tab(&mut self) {
@@ -1670,6 +1682,76 @@ impl KViewerApp {
         tab.selection = None;
     }
 
+    fn save_session_tabs_now(&self) {
+        if self.verify_mode || self.bench_mode || self.restoring_session {
+            return;
+        }
+        let mut ws = load_window_state(&self.state_path);
+        ws.open_tabs = self.tabs.iter().map(|t| t.storage_path_key()).collect();
+        ws.active_tab_path = self.active_tab_ref().map(|t| t.storage_path_key());
+        let _ = save_window_state(&self.state_path, &ws);
+    }
+
+    fn restore_last_session(&mut self) {
+        let saved = load_window_state(&self.state_path);
+        let (targets, active_path, skipped) = resolve_startup_restore_targets(
+            self.settings.startup,
+            false,
+            self.verify_mode || self.bench_mode,
+            &saved,
+        );
+        if targets.is_empty() && skipped == 0 {
+            return;
+        }
+        self.restoring_session = true;
+        let mut failed = skipped;
+        for raw in targets {
+            let tabs_before = self.tabs.len();
+            self.open_or_focus_tab(Path::new(&raw), None);
+            if self.error_banner.is_some() && self.tabs.len() == tabs_before {
+                failed += 1;
+                self.error_banner = None;
+                self.last_failed_path = None;
+            }
+        }
+        if let Some(active_key) = active_path {
+            let active_is_zip = parse_zip_member_path(&active_key).is_some();
+            let active_canon = if active_is_zip {
+                None
+            } else {
+                std::fs::canonicalize(&active_key).ok()
+            };
+            let found = self.tabs.iter().position(|t| {
+                if t.storage_path_key() == active_key {
+                    return true;
+                }
+                if !active_is_zip
+                    && t.zip_source().is_none()
+                    && let Some(ref ac) = active_canon
+                {
+                    let tc = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+                    return &tc == ac;
+                }
+                false
+            });
+            if let Some(idx) = found
+                && idx != self.active_tab
+            {
+                self.active_tab = idx;
+                self.refresh_bookmarks();
+            }
+        }
+        self.restoring_session = false;
+        if failed > 0 && self.status_banner.is_none() {
+            self.status_banner = Some(format!(
+                "마지막 세션 복원: 열 수 없는 파일 {failed}개는 건너뛰었습니다."
+            ));
+        }
+        if !self.tabs.is_empty() || failed > 0 {
+            self.save_session_tabs_now();
+        }
+    }
+
     fn save_window_state_now(&self, window: &Window) {
         let sz = window.viewport_size();
         let ws = WindowState {
@@ -1721,6 +1803,7 @@ impl KViewerApp {
         self.reset_search_for_session_change();
         self.active_tab = idx;
         self.refresh_bookmarks();
+        self.save_session_tabs_now();
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -1745,6 +1828,7 @@ impl KViewerApp {
             self.active_tab = self.tabs.len() - 1;
         }
         self.refresh_bookmarks();
+        self.save_session_tabs_now();
     }
 
     pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
@@ -1931,44 +2015,25 @@ impl KViewerApp {
     }
 
     pub fn assign_shortcut(&mut self, cmd_id: &str, spec: String, append: bool) -> bool {
-        let mut candidate = self.settings.clone();
-        let list = if append {
-            let mut existing = effective_keys_for(&candidate, cmd_id);
-            if !existing.iter().any(|k| k.eq_ignore_ascii_case(&spec)) {
-                existing.push(spec.clone());
+        match apply_shortcut_assignment(&mut self.settings, cmd_id, &spec, append) {
+            Ok(km) => {
+                self.keymap = km;
+                self.capturing_shortcut = None;
+                self.shortcut_conflict_msg = None;
+                self.persist_settings_now();
+                true
             }
-            existing
-        } else {
-            vec![spec.clone()]
-        };
-        candidate.keys.insert(cmd_id.to_string(), list);
-
-        let (km, conflicts) = KeyMap::from_settings(&candidate);
-        if let Some(c) = conflicts.first() {
-            let first = command_label(&c.first_command);
-            let second = command_label(&c.second_command);
-            let msg =
-                format!("단축키 충돌: '{spec}'은 이미 '{first}' / '{second}'에 사용 중입니다.");
-            self.shortcut_conflict_msg = Some(msg.clone());
-            self.status_banner = Some(msg);
-            self.capturing_shortcut = None;
-            return false;
+            Err(msg) => {
+                self.shortcut_conflict_msg = Some(msg.clone());
+                self.status_banner = Some(msg);
+                self.capturing_shortcut = None;
+                false
+            }
         }
-
-        self.settings.keys = candidate.keys;
-        self.keymap = km;
-        self.capturing_shortcut = None;
-        self.shortcut_conflict_msg = None;
-        self.persist_settings_now();
-        true
     }
 
     pub fn remove_shortcut_binding(&mut self, cmd_id: &str, idx: usize) {
-        let mut existing = effective_keys_for(&self.settings, cmd_id);
-        if idx < existing.len() {
-            existing.remove(idx);
-            self.settings.keys.insert(cmd_id.to_string(), existing);
-            let (km, _) = KeyMap::from_settings(&self.settings);
+        if let Some(km) = remove_shortcut_at(&mut self.settings, cmd_id, idx) {
             self.keymap = km;
             self.shortcut_conflict_msg = None;
             self.persist_settings_now();
@@ -1978,9 +2043,7 @@ impl KViewerApp {
     pub fn reset_shortcuts_only(&mut self) {
         self.capturing_shortcut = None;
         self.shortcut_conflict_msg = None;
-        self.settings.keys = default_keybindings();
-        let (km, _) = KeyMap::from_settings(&self.settings);
-        self.keymap = km;
+        self.keymap = reset_all_shortcuts(&mut self.settings);
         self.persist_settings_now();
         self.status_banner = Some("단축키를 기본값으로 복원했습니다.".into());
     }
@@ -4161,6 +4224,95 @@ fn doc_raw_len_ok(raw_len: u64) -> bool {
     raw_len <= 4 * 1024 * 1024
 }
 
+fn apply_shortcut_assignment(
+    settings: &mut Settings,
+    cmd_id: &str,
+    spec: &str,
+    append: bool,
+) -> Result<KeyMap, String> {
+    let Some(new_combo) = KeyCombo::parse(spec) else {
+        return Err(format!("지원하지 않는 단축키 형식: '{spec}'"));
+    };
+    let mut candidate = settings.clone();
+    let list = if append {
+        let mut existing = effective_keys_for(&candidate, cmd_id);
+        let already_bound = existing.iter().any(|k| {
+            k.eq_ignore_ascii_case(spec) || KeyCombo::parse(k).as_ref() == Some(&new_combo)
+        });
+        if !already_bound {
+            existing.push(spec.to_string());
+        }
+        existing
+    } else {
+        vec![spec.to_string()]
+    };
+    candidate.keys.insert(cmd_id.to_string(), list);
+
+    let (km, conflicts) = KeyMap::from_settings(&candidate);
+    if let Some(c) = conflicts.iter().find(|c| {
+        KeyCombo::parse(&c.combo).as_ref() == Some(&new_combo)
+            && (c.first_command == cmd_id || c.second_command == cmd_id)
+    }) {
+        let first = command_label(&c.first_command);
+        let second = command_label(&c.second_command);
+        return Err(format!(
+            "단축키 충돌: '{spec}'은 이미 '{first}' / '{second}'에 사용 중입니다."
+        ));
+    }
+
+    settings.keys = candidate.keys;
+    Ok(km)
+}
+
+fn remove_shortcut_at(settings: &mut Settings, cmd_id: &str, idx: usize) -> Option<KeyMap> {
+    let mut existing = effective_keys_for(settings, cmd_id);
+    if idx < existing.len() {
+        existing.remove(idx);
+        settings.keys.insert(cmd_id.to_string(), existing);
+        let (km, _) = KeyMap::from_settings(settings);
+        Some(km)
+    } else {
+        None
+    }
+}
+
+fn reset_all_shortcuts(settings: &mut Settings) -> KeyMap {
+    settings.keys = default_keybindings();
+    KeyMap::from_settings(settings).0
+}
+
+fn startup_entry_exists(raw_path: &str) -> bool {
+    if let Some((zip_path, _, _)) = parse_zip_member_path(raw_path) {
+        zip_path.exists()
+    } else {
+        Path::new(raw_path).exists()
+    }
+}
+
+fn resolve_startup_restore_targets(
+    startup: StartupBehavior,
+    has_initial_path: bool,
+    verify_or_bench: bool,
+    state: &WindowState,
+) -> (Vec<String>, Option<String>, usize) {
+    if startup != StartupBehavior::RestoreLast || has_initial_path || verify_or_bench {
+        return (Vec::new(), None, 0);
+    }
+    let mut existing_paths = Vec::new();
+    let mut skipped = 0usize;
+    for raw in &state.open_tabs {
+        if existing_paths.iter().any(|p| p == raw) {
+            continue;
+        }
+        if startup_entry_exists(raw) {
+            existing_paths.push(raw.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    (existing_paths, state.active_tab_path.clone(), skipped)
+}
+
 fn main() {
     let cli_needs_console = std::env::args_os()
         .skip(1)
@@ -4579,6 +4731,7 @@ mod tests {
 
         let schema_str = include_str!("../../../docs/settings.schema.json");
         assert!(schema_str.contains("\"schema_version\""));
+        assert!(schema_str.contains("\"startup\""));
         assert!(schema_str.contains("\"slots\""));
         assert!(schema_str.contains("\"detect_chapters\""));
 
@@ -4845,38 +4998,54 @@ mod tests {
         assert!(orig_next.iter().any(|k| k == "Space"));
 
         // 1. Replace with a free key "N" -> accepted.
-        let mut candidate = loaded.settings.clone();
-        candidate
-            .keys
-            .insert("next_screen".into(), vec!["N".into()]);
-        let (km, conflicts) = KeyMap::from_settings(&candidate);
-        assert!(conflicts.is_empty());
+        let km = apply_shortcut_assignment(&mut loaded.settings, "next_screen", "N", false)
+            .expect("assign N");
         assert_eq!(
             km.resolve(false, false, false, "n"),
             Some(Action::NextScreen)
         );
 
-        // 2. Assigning a key already bound to `toc` ("Ctrl+T") -> conflict detected.
-        let mut conflict_cand = candidate.clone();
-        conflict_cand
-            .keys
-            .insert("next_screen".into(), vec!["Ctrl+T".into()]);
-        let (_, conflicts) = KeyMap::from_settings(&conflict_cand);
-        assert_eq!(conflicts.len(), 1);
+        // 2. Append alias spelling ("Ctrl+Plus" when "Ctrl+=" is already bound) -> deduplicated.
+        let before_len = effective_keys_for(&loaded.settings, "font_up").len();
+        let _ = apply_shortcut_assignment(&mut loaded.settings, "font_up", "Ctrl+Plus", true)
+            .expect("append alias");
+        assert_eq!(
+            effective_keys_for(&loaded.settings, "font_up").len(),
+            before_len
+        );
 
-        // 3. Explicit unbind ("[]") persists cleanly and does not inherit defaults.
+        // 3. Unrelated pre-existing conflict in settings.json must NOT block or get blamed on "M".
         loaded
             .settings
             .keys
-            .insert("next_screen".into(), Vec::new());
+            .insert("open".into(), vec!["F9".into()]);
+        loaded
+            .settings
+            .keys
+            .insert("open_folder".into(), vec!["F9".into()]);
+        let km = apply_shortcut_assignment(&mut loaded.settings, "next_screen", "M", false)
+            .expect("unrelated conflict should not block M");
+        assert_eq!(
+            km.resolve(false, false, false, "m"),
+            Some(Action::NextScreen)
+        );
+
+        // 4. Assigning a key already bound to `toc` ("Ctrl+T") -> conflict message blames Ctrl+T.
+        let err = apply_shortcut_assignment(&mut loaded.settings, "next_screen", "Ctrl+T", false)
+            .expect_err("Ctrl+T conflict");
+        assert!(err.contains("Ctrl+T"));
+
+        // 5. Removing the last binding produces explicit unbind ("[]") and persists on disk.
+        let km = remove_shortcut_at(&mut loaded.settings, "next_screen", 0).expect("remove idx 0");
+        assert_eq!(km.resolve(false, false, false, "m"), None);
         let mt = save_settings_checked(&cfg, &loaded.settings, &mut loaded.raw_root, None, true)
             .expect("save unbind");
         let reloaded = load_settings_detailed(&cfg);
         assert!(effective_keys_for(&reloaded.settings, "next_screen").is_empty());
 
-        // 4. Resetting keys restores default bindings on disk.
+        // 6. Resetting keys restores default bindings on disk.
         let mut reset = reloaded;
-        reset.settings.keys = default_keybindings();
+        let _ = reset_all_shortcuts(&mut reset.settings);
         let _ = save_settings_checked(&cfg, &reset.settings, &mut reset.raw_root, mt, true)
             .expect("save reset");
         let after = load_settings_detailed(&cfg);
@@ -4885,6 +5054,83 @@ mod tests {
                 .iter()
                 .any(|k| k == "Space")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_behavior_settings_and_session_restore_targets() {
+        let dir =
+            std::env::temp_dir().join(format!("k-viewer-startup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+
+        // 1. Omitted `startup` defaults to StartScreen.
+        std::fs::write(&cfg, r#"{"schema_version":1}"#).expect("write omitted");
+        let omitted = load_settings_detailed(&cfg);
+        assert_eq!(omitted.settings.startup, StartupBehavior::StartScreen);
+
+        // 2. Round-trip `restore_last` and reset back to `start_screen`.
+        let mut saved = omitted;
+        saved.settings.startup = StartupBehavior::RestoreLast;
+        let _ = save_settings_checked(&cfg, &saved.settings, &mut saved.raw_root, None, true)
+            .expect("save restore_last");
+        let raw_txt = std::fs::read_to_string(&cfg).expect("read cfg");
+        assert!(raw_txt.contains("\"restore_last\""));
+        let reloaded = load_settings_detailed(&cfg);
+        assert_eq!(reloaded.settings.startup, StartupBehavior::RestoreLast);
+
+        // 3. Partial recovery preserves valid `startup` even when another field is invalid.
+        std::fs::write(
+            &cfg,
+            r#"{"schema_version":1,"startup":"restore_last","font":{"size_px":"oops"}}"#,
+        )
+        .expect("write partial");
+        let partial = load_settings_detailed(&cfg);
+        assert_eq!(partial.settings.startup, StartupBehavior::RestoreLast);
+
+        let reset = reset_settings_only(&cfg).expect("reset settings");
+        assert_eq!(reset.settings.startup, StartupBehavior::StartScreen);
+
+        // 4. `resolve_startup_restore_targets` filtering, dedup, skip count, and guards.
+        let txt_path = dir.join("a.txt");
+        let zip_path = dir.join("bundle.zip");
+        let missing_path = dir.join("missing.txt");
+        std::fs::write(&txt_path, "hello").expect("write txt");
+        std::fs::write(&zip_path, "zip").expect("write zip");
+
+        let txt_key = txt_path.to_string_lossy().into_owned();
+        let zip_member = format_zip_member_path(&zip_path, 0, "1화.txt");
+        let missing_key = missing_path.to_string_lossy().into_owned();
+        let ws = WindowState {
+            open_tabs: vec![
+                txt_key.clone(),
+                missing_key,
+                zip_member.clone(),
+                txt_key.clone(),
+            ],
+            active_tab_path: Some(zip_member.clone()),
+            ..WindowState::default()
+        };
+
+        assert_eq!(
+            resolve_startup_restore_targets(StartupBehavior::StartScreen, false, false, &ws),
+            (Vec::new(), None, 0)
+        );
+        assert_eq!(
+            resolve_startup_restore_targets(StartupBehavior::RestoreLast, true, false, &ws),
+            (Vec::new(), None, 0)
+        );
+        assert_eq!(
+            resolve_startup_restore_targets(StartupBehavior::RestoreLast, false, true, &ws),
+            (Vec::new(), None, 0)
+        );
+        let (targets, active, skipped) =
+            resolve_startup_restore_targets(StartupBehavior::RestoreLast, false, false, &ws);
+        assert_eq!(targets, vec![txt_key, zip_member.clone()]);
+        assert_eq!(active, Some(zip_member));
+        assert_eq!(skipped, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

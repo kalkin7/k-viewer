@@ -92,6 +92,11 @@ pub fn load_settings_detailed(path: &Path) -> SettingsLoadResult {
             ));
             let mut s = Settings::default();
             if let Some(obj) = raw_root.as_object() {
+                if let Some(v) = obj.get("startup")
+                    && let Ok(startup) = serde_json::from_value(v.clone())
+                {
+                    s.startup = startup;
+                }
                 if let Some(v) = obj.get("view")
                     && let Ok(view) = serde_json::from_value(v.clone())
                 {

@@ -11,8 +11,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use reader_core::{
-    MouseZoneAction, TextAlignment, ThemeColors, ThemePreset, ViewMode, WrapPolicy,
-    wcag_contrast_ratio,
+    MouseZoneAction, StartupBehavior, TextAlignment, ThemeColors, ThemePreset, ViewMode,
+    WrapPolicy, wcag_contrast_ratio,
 };
 
 fn small_btn(
@@ -37,6 +37,7 @@ fn small_btn(
         .bg(bg)
         .text_color(if active { accent } else { ink })
         .text_xs()
+        .whitespace_nowrap()
         .cursor_pointer()
         .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
         .on_click(cx.listener(move |this, _, w, cx| {
@@ -1485,6 +1486,50 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         .child("설정 저장 슬롯"),
                 )
                 .child(slots_col)
+                .child(
+                    div()
+                        .mt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child("시작 동작"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(small_btn(
+                            "startup-start-screen",
+                            "시작 화면 표시",
+                            app.settings.startup == StartupBehavior::StartScreen,
+                            ink,
+                            accent,
+                            |this, _, _| {
+                                this.settings.startup = StartupBehavior::StartScreen;
+                                this.persist_settings_now();
+                            },
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "startup-restore-last",
+                            "마지막 파일 다시 열기",
+                            app.settings.startup == StartupBehavior::RestoreLast,
+                            ink,
+                            accent,
+                            |this, _, _| {
+                                this.settings.startup = StartupBehavior::RestoreLast;
+                                this.persist_settings_now();
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("파일 없이 실행할 때 시작 화면을 열거나 마지막에 열려 있던 탭을 그대로 복원합니다."),
+                )
                 .child(
                     div()
                         .mt_2()

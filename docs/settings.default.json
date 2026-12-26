@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "startup": "start_screen",
   "view": {
     "mode": "single",
     "chrome": "normal",

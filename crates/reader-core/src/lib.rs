@@ -543,10 +543,19 @@ pub struct SettingsSlot {
     pub theme: ThemeSettings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupBehavior {
+    #[default]
+    StartScreen,
+    RestoreLast,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
+    pub startup: StartupBehavior,
     pub view: ViewSettings,
     pub font: FontSettings,
     pub theme: ThemeSettings,
@@ -560,6 +569,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
+            startup: StartupBehavior::default(),
             view: ViewSettings::default(),
             font: FontSettings::default(),
             theme: ThemeSettings::default(),
