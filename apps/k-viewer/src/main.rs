@@ -543,10 +543,14 @@ pub struct KViewerApp {
     pub recent_files: Vec<RecentFile>,
     pub recent_folders: Vec<RecentFolder>,
     pub status_banner: Option<String>,
+    status_banner_expires_at: Option<Instant>,
+    status_banner_gen: u64,
+    status_banner_scheduled_gen: u64,
     pub error_banner: Option<String>,
     pub layout_state: Arc<Mutex<SharedLayoutState>>,
     pub image_cache: Arc<Mutex<ImageLruCache>>,
     pub async_guard: AsyncGenerationGuard,
+    pub search_bar_open: bool,
     pub search_input: Entity<SearchInput>,
     pub search_history_items: Vec<String>,
     pub goto_open: bool,
@@ -701,10 +705,14 @@ impl KViewerApp {
             recent_files: Vec::new(),
             recent_folders: Vec::new(),
             status_banner,
+            status_banner_expires_at: None,
+            status_banner_gen: 0,
+            status_banner_scheduled_gen: 0,
             error_banner: None,
             layout_state: Arc::new(Mutex::new(SharedLayoutState::new())),
             image_cache: Arc::new(Mutex::new(ImageLruCache::new(DEFAULT_IMAGE_CACHE_BYTES))),
             async_guard: AsyncGenerationGuard::new(),
+            search_bar_open: false,
             search_input,
             search_history_items: Vec::new(),
             goto_open: false,
@@ -1381,8 +1389,27 @@ impl KViewerApp {
         }
     }
 
+    fn set_transient_status(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(msg.into());
+        self.status_banner_expires_at = Some(Instant::now() + Duration::from_millis(2500));
+        self.status_banner_gen = self.status_banner_gen.wrapping_add(1);
+    }
+
+    fn set_persistent_status(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(msg.into());
+        self.status_banner_expires_at = None;
+        self.status_banner_gen = self.status_banner_gen.wrapping_add(1);
+    }
+
+    fn clear_status_banner(&mut self) {
+        self.status_banner = None;
+        self.status_banner_expires_at = None;
+        self.status_banner_gen = self.status_banner_gen.wrapping_add(1);
+    }
+
     fn reset_search_for_session_change(&mut self) {
         self.async_guard.next_session();
+        self.search_bar_open = false;
         self.search_in_progress = false;
         self.search_results.clear();
         self.search_active_idx = None;
@@ -1435,7 +1462,7 @@ impl KViewerApp {
 
     pub fn toggle_bookmark_here(&mut self) {
         let Some(bid) = self.ensure_active_book_id() else {
-            self.status_banner = Some("책갈피를 저장할 수 없습니다 (기록 DB 확인 필요).".into());
+            self.set_persistent_status("책갈피를 저장할 수 없습니다 (기록 DB 확인 필요).");
             return;
         };
         let Some(tab) = self.active_tab_ref() else {
@@ -1461,11 +1488,15 @@ impl KViewerApp {
                     self.last_deleted_bookmark = deleted;
                 }
                 self.refresh_bookmarks();
-                self.status_banner = Some("책갈피를 삭제했습니다.".into());
+                if self.last_deleted_bookmark.is_some() {
+                    self.set_persistent_status("책갈피를 삭제했습니다.");
+                } else {
+                    self.set_transient_status("책갈피를 삭제했습니다.");
+                }
             } else {
                 let _ = db.add_bookmark(bid, &anchor, &excerpt);
                 self.refresh_bookmarks();
-                self.status_banner = Some("현재 위치에 책갈피를 추가했습니다.".into());
+                self.set_transient_status("현재 위치에 책갈피를 추가했습니다.");
             }
         }
     }
@@ -1476,7 +1507,7 @@ impl KViewerApp {
         {
             self.last_deleted_bookmark = Some(deleted);
             self.refresh_bookmarks();
-            self.status_banner = Some("책갈피를 삭제했습니다 (되돌리기 가능).".into());
+            self.set_persistent_status("책갈피를 삭제했습니다 (되돌리기 가능).");
         }
     }
 
@@ -1487,10 +1518,10 @@ impl KViewerApp {
             match db.restore_bookmark(&rec) {
                 Ok(_) => {
                     self.refresh_bookmarks();
-                    self.status_banner = Some("삭제한 책갈피를 복원했습니다.".into());
+                    self.set_transient_status("삭제한 책갈피를 복원했습니다.");
                 }
                 Err(err) => {
-                    self.status_banner = Some(format!("책갈피 복원 실패: {err}"));
+                    self.set_persistent_status(format!("책갈피 복원 실패: {err}"));
                 }
             }
         }
@@ -1525,7 +1556,7 @@ impl KViewerApp {
 
     pub fn cycle_bookmark(&mut self, forward: bool) {
         if self.bookmarks.is_empty() {
-            self.status_banner = Some("저장된 책갈피가 없습니다.".into());
+            self.set_transient_status("저장된 책갈피가 없습니다.");
             return;
         }
         let cur_pos = self
@@ -1590,13 +1621,36 @@ impl KViewerApp {
             ));
         }
         self.search_confirmed = false;
-        self.left_tab = LeftPanelTab::Search;
-        self.left_panel_open = true;
+        self.search_bar_open = true;
         let si = self.search_input.clone();
         si.update(cx, |input, cx| {
+            input.select_all();
             input.focus(window, cx);
             cx.notify();
         });
+    }
+
+    pub fn toggle_search_results_list(&mut self) {
+        self.search_bar_open = true;
+        if self.left_panel_open && self.left_tab == LeftPanelTab::Search {
+            self.left_panel_open = false;
+        } else {
+            self.left_tab = LeftPanelTab::Search;
+            self.left_panel_open = true;
+        }
+    }
+
+    pub fn submit_search_or_cycle(&mut self, query: String, shift: bool, cx: &mut Context<Self>) {
+        if should_cycle_on_search_submit(
+            &query,
+            &self.search_query,
+            self.search_in_progress,
+            !self.search_results.is_empty(),
+        ) {
+            self.cycle_search_hit(!shift);
+        } else {
+            self.start_search(query, cx);
+        }
     }
 
     pub fn cancel_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1611,7 +1665,10 @@ impl KViewerApp {
         }
         self.search_results.clear();
         self.search_active_idx = None;
-        self.left_panel_open = false;
+        self.search_bar_open = false;
+        if self.left_tab == LeftPanelTab::Search {
+            self.left_panel_open = false;
+        }
         self.focus_handle.focus(window, cx);
     }
 
@@ -1671,10 +1728,10 @@ impl KViewerApp {
                     app.search_results = hits;
                     if count > 0 {
                         app.jump_to_search_hit(0, false);
-                        app.status_banner = None;
+                        app.clear_status_banner();
                     } else {
                         app.search_active_idx = None;
-                        app.status_banner = Some("검색 결과가 없습니다.".into());
+                        app.set_transient_status("검색 결과가 없습니다.");
                     }
                 }
                 cx.notify();
@@ -1750,7 +1807,7 @@ impl KViewerApp {
         if let Some(db) = &self.history_db {
             let _ = db.clear_search_history();
             self.search_history_items.clear();
-            self.status_banner = Some("검색어 기록을 모두 삭제했습니다.".into());
+            self.set_transient_status("검색어 기록을 모두 삭제했습니다.");
         }
     }
 
@@ -1761,7 +1818,7 @@ impl KViewerApp {
 
     pub fn open_goto_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
-            self.status_banner = Some("열린 문서가 없습니다.".into());
+            self.set_transient_status("열린 문서가 없습니다.");
             return;
         }
         self.goto_open = true;
@@ -1797,7 +1854,7 @@ impl KViewerApp {
                     tab.nav_history.push(cur_anchor);
                 }
                 self.seek_to_ratio((pct / 100.0).clamp(0.0, 1.0));
-                self.status_banner = Some(format!("{pct:.0}% 위치로 이동했습니다."));
+                self.set_transient_status(format!("{pct:.0}% 위치로 이동했습니다."));
             }
             GotoTarget::Line(line_no) => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1812,7 +1869,7 @@ impl KViewerApp {
                     tab.selection = None;
                 }
                 self.mark_progress_dirty();
-                self.status_banner = Some(format!("{line_no}번째 줄로 이동했습니다."));
+                self.set_transient_status(format!("{line_no}번째 줄로 이동했습니다."));
             }
         }
         self.goto_open = false;
@@ -1903,7 +1960,7 @@ impl KViewerApp {
         }
         self.restoring_session = false;
         if failed > 0 && self.status_banner.is_none() {
-            self.status_banner = Some(format!(
+            self.set_persistent_status(format!(
                 "마지막 세션 복원: 열 수 없는 파일 {failed}개는 건너뛰었습니다."
             ));
         }
@@ -2111,7 +2168,7 @@ impl KViewerApp {
                 count = chapters.len();
             }
         }
-        self.status_banner = Some(if enabled {
+        self.set_transient_status(if enabled {
             format!("회차를 다시 탐색했습니다 ({count}개 검출, 현재 위치 유지).")
         } else {
             "회차 자동 인식이 꺼져 있습니다.".into()
@@ -2143,7 +2200,7 @@ impl KViewerApp {
             tab.history.reset_to_offset(keep);
         }
         self.persist_settings_now();
-        self.status_banner = Some(format!("행간: {:.1}배", self.settings.font.line_height));
+        self.set_transient_status(format!("행간: {:.1}배", self.settings.font.line_height));
     }
 
     pub fn adjust_letter_spacing(&mut self, delta: f32) {
@@ -2154,7 +2211,7 @@ impl KViewerApp {
             tab.history.reset_to_offset(keep);
         }
         self.persist_settings_now();
-        self.status_banner = Some(format!("자간: {:.1}px", self.settings.font.letter_px));
+        self.set_transient_status(format!("자간: {:.1}px", self.settings.font.letter_px));
     }
 
     pub fn open_adjacent_file(&mut self, forward: bool) -> bool {
@@ -2162,7 +2219,7 @@ impl KViewerApp {
             .active_tab_ref()
             .map(|t| (t.path.clone(), t.zip_source().cloned()))
         else {
-            self.status_banner = Some("열린 문서가 없습니다.".into());
+            self.set_transient_status("열린 문서가 없습니다.");
             return false;
         };
 
@@ -2194,13 +2251,13 @@ impl KViewerApp {
                 }
                 self.save_session_tabs_now();
             }
-            self.status_banner = Some(format!("파일 이동: {}", next_entry.display_name));
+            self.set_transient_status(format!("파일 이동: {}", next_entry.display_name));
             return true;
         }
 
         // 2. Same folder natural-sorted sibling file (`.txt`, `.epub`, `.zip`, `.7z`).
         let Some(parent) = cur_path.parent() else {
-            self.status_banner = Some("상위 폴더를 확인할 수 없습니다.".into());
+            self.set_transient_status("상위 폴더를 확인할 수 없습니다.");
             return false;
         };
         let files: Vec<FolderEntry> = list_folder_entries(parent)
@@ -2212,18 +2269,15 @@ impl KViewerApp {
             let ec = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
             ec == cur_canon
         }) else {
-            self.status_banner = Some("현재 폴더에서 이 파일을 찾을 수 없습니다.".into());
+            self.set_transient_status("현재 폴더에서 이 파일을 찾을 수 없습니다.");
             return false;
         };
         let Some(next_idx) = find_adjacent_entry_index(files.len(), cur_pos, forward) else {
-            self.status_banner = Some(
-                if forward {
-                    "폴더의 마지막 파일입니다."
-                } else {
-                    "폴더의 첫 번째 파일입니다."
-                }
-                .into(),
-            );
+            self.set_transient_status(if forward {
+                "폴더의 마지막 파일입니다."
+            } else {
+                "폴더의 첫 번째 파일입니다."
+            });
             return false;
         };
 
@@ -2280,7 +2334,7 @@ impl KViewerApp {
             self.save_session_tabs_now();
         }
         if let Some(title) = self.active_tab_ref().map(|t| t.title.clone()) {
-            self.status_banner = Some(format!("파일 이동: {title}"));
+            self.set_transient_status(format!("파일 이동: {title}"));
         }
         true
     }
@@ -2316,7 +2370,7 @@ impl KViewerApp {
         let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
         self.resolved_font = resolved;
         self.save_settings_to_disk(false);
-        self.status_banner = Some("설정 패널을 열기 전 상태로 되돌렸습니다.".into());
+        self.set_transient_status("설정 패널을 열기 전 상태로 되돌렸습니다.");
     }
 
     pub fn close_settings(&mut self, window: &Window) {
@@ -2362,7 +2416,7 @@ impl KViewerApp {
             }
             Err(msg) => {
                 self.shortcut_conflict_msg = Some(msg.clone());
-                self.status_banner = Some(msg);
+                self.set_persistent_status(msg);
                 self.capturing_shortcut = None;
                 false
             }
@@ -2382,7 +2436,7 @@ impl KViewerApp {
         self.shortcut_conflict_msg = None;
         self.keymap = reset_all_shortcuts(&mut self.settings);
         self.persist_settings_now();
-        self.status_banner = Some("단축키를 기본값으로 복원했습니다.".into());
+        self.set_transient_status("단축키를 기본값으로 복원했습니다.");
     }
 
     fn slot_summary(&self) -> String {
@@ -2407,7 +2461,7 @@ impl KViewerApp {
         };
         self.settings.slots.insert(slot_id.to_string(), slot);
         self.save_settings_to_disk(false);
-        self.status_banner = Some(format!("슬롯 {slot_id}에 현재 설정을 저장했습니다."));
+        self.set_transient_status(format!("슬롯 {slot_id}에 현재 설정을 저장했습니다."));
     }
 
     pub fn load_slot(&mut self, slot_id: &str, window: &Window) {
@@ -2426,41 +2480,47 @@ impl KViewerApp {
         let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
         self.resolved_font = resolved;
         self.save_settings_to_disk(false);
-        self.status_banner = Some(format!("슬롯 {slot_id} ({})를 불러왔습니다.", slot.name));
+        self.set_transient_status(format!("슬롯 {slot_id} ({})를 불러왔습니다.", slot.name));
     }
 
     pub fn clear_slot(&mut self, slot_id: &str) {
         self.settings.slots.remove(slot_id);
         self.save_settings_to_disk(false);
-        self.status_banner = Some(format!("슬롯 {slot_id}을 비웠습니다."));
+        self.set_transient_status(format!("슬롯 {slot_id}을 비웠습니다."));
     }
 
     fn save_settings_to_disk(&mut self, force: bool) {
         if !force && self.settings_parse_error.is_some() {
-            self.status_banner = Some(
-                "손상된 settings.json 원본 보호 중: 파일을 수정 후 '다시 읽기'하거나 '설정만 초기화'를 선택하세요."
-                    .into(),
+            self.set_persistent_status(
+                "손상된 settings.json 원본 보호 중: 파일을 수정 후 '다시 읽기'하거나 '설정만 초기화'를 선택하세요.",
             );
             return;
         }
-        if let Ok(mut guard) = self.raw_settings_root.0.lock()
-            && let Some(loaded) = guard.as_mut()
-        {
-            match save_settings_checked(
-                &self.settings_path,
-                &self.settings,
-                &mut loaded.raw_root,
-                self.settings_mtime,
-                force,
-            ) {
+        let save_res = {
+            if let Ok(mut guard) = self.raw_settings_root.0.lock()
+                && let Some(loaded) = guard.as_mut()
+            {
+                Some(save_settings_checked(
+                    &self.settings_path,
+                    &self.settings,
+                    &mut loaded.raw_root,
+                    self.settings_mtime,
+                    force,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(res) = save_res {
+            match res {
                 Ok(new_mtime) => {
                     self.settings_mtime = new_mtime;
                     let (km, conflicts) = KeyMap::from_settings(&self.settings);
                     if conflicts.is_empty() {
                         self.keymap = km;
-                        self.status_banner = None;
+                        self.clear_status_banner();
                     } else {
-                        self.status_banner = Some(format!(
+                        self.set_persistent_status(format!(
                             "단축키 중복: '{}' ({} / {})",
                             conflicts[0].combo,
                             conflicts[0].first_command,
@@ -2469,12 +2529,12 @@ impl KViewerApp {
                     }
                 }
                 Err(store::StoreError::ExternalConflict) => {
-                    self.status_banner = Some(
-                        "settings.json이 외부에서 변경되었습니다. '다시 읽기'를 눌러주세요.".into(),
+                    self.set_persistent_status(
+                        "settings.json이 외부에서 변경되었습니다. '다시 읽기'를 눌러주세요.",
                     );
                 }
                 Err(err) => {
-                    self.status_banner = Some(format!("설정 저장 실패: {err}"));
+                    self.set_persistent_status(format!("설정 저장 실패: {err}"));
                 }
             }
         }
@@ -2484,19 +2544,19 @@ impl KViewerApp {
         let loaded = load_settings_detailed(&self.settings_path);
         if let Some(err) = loaded.parse_error {
             self.settings_parse_error = Some(err.clone());
-            self.status_banner = Some(err);
+            self.set_persistent_status(err);
             return;
         }
         self.settings_parse_error = None;
         let (km, conflicts) = KeyMap::from_settings(&loaded.settings);
         if !conflicts.is_empty() {
-            self.status_banner = Some(format!(
+            self.set_persistent_status(format!(
                 "단축키 중복으로 직전 키 맵 유지: '{}' ({} / {})",
                 conflicts[0].combo, conflicts[0].first_command, conflicts[0].second_command
             ));
         } else {
             self.keymap = km;
-            self.status_banner = Some("설정을 다시 읽었습니다.".into());
+            self.set_transient_status("설정을 다시 읽었습니다.");
         }
         self.settings = loaded.settings.clone();
         let detect = self.settings.text.detect_chapters;
@@ -2523,14 +2583,14 @@ impl KViewerApp {
                 let (km, _) = KeyMap::from_settings(&self.settings);
                 self.keymap = km;
                 self.raw_settings_root = serde_json_holder::JsonValue::new(loaded);
-                self.status_banner = Some("설정만 초기화했습니다 (독서 기록 보존됨).".into());
+                self.set_transient_status("설정만 초기화했습니다 (독서 기록 보존됨).");
                 let available = window.text_system().all_font_names();
                 let (resolved, _) =
                     resolve_korean_font_name(&self.settings.font.family, &available);
                 self.resolved_font = resolved;
             }
             Err(err) => {
-                self.status_banner = Some(format!("설정 초기화 실패: {err}"));
+                self.set_persistent_status(format!("설정 초기화 실패: {err}"));
             }
         }
     }
@@ -2542,7 +2602,7 @@ impl KViewerApp {
                 tab.book_id = None;
             }
             self.refresh_recent_lists();
-            self.status_banner = Some("독서 기록만 삭제했습니다 (설정 보존됨).".into());
+            self.set_transient_status("독서 기록만 삭제했습니다 (설정 보존됨).");
         }
     }
 
@@ -2653,7 +2713,7 @@ impl KViewerApp {
             return;
         };
         let Some(dest_spine) = book.find_spine_by_path(target_path) else {
-            self.status_banner = Some(format!("링크 대상을 찾을 수 없습니다: {target_path}"));
+            self.set_transient_status(format!("링크 대상을 찾을 수 없습니다: {target_path}"));
             return;
         };
         let dest_offset = fragment
@@ -2702,7 +2762,6 @@ impl KViewerApp {
         let text: String = raw.chars().filter(|&c| c != '\u{FFFC}').collect();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_banner = Some("선택한 본문을 복사했습니다.".into());
         }
     }
 
@@ -2952,12 +3011,14 @@ impl KViewerApp {
                 } else if self.settings_open {
                     self.close_settings(window);
                 } else if self.left_panel_open && self.left_tab == LeftPanelTab::Search {
+                    self.left_panel_open = false;
+                } else if self.search_bar_open {
                     self.cancel_search(window, cx);
                 } else if self.left_panel_open {
                     self.left_panel_open = false;
                 } else if self.error_banner.is_some() || self.status_banner.is_some() {
                     self.error_banner = None;
-                    self.status_banner = None;
+                    self.clear_status_banner();
                 } else if window.is_fullscreen() {
                     self.toggle_fullscreen_preserving_state(window, cx);
                 }
@@ -3728,6 +3789,33 @@ impl Render for KViewerApp {
             self.save_active_progress_now();
         }
 
+        // Auto-dismiss transient status toast after 2.5s without requiring a close click.
+        if let Some(exp) = self.status_banner_expires_at {
+            let now = Instant::now();
+            if now >= exp {
+                self.status_banner = None;
+                self.status_banner_expires_at = None;
+            } else if self.status_banner_scheduled_gen != self.status_banner_gen {
+                self.status_banner_scheduled_gen = self.status_banner_gen;
+                let expected_gen = self.status_banner_gen;
+                let wait = exp.saturating_duration_since(now) + Duration::from_millis(30);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.status_banner_gen == expected_gen
+                            && app
+                                .status_banner_expires_at
+                                .is_some_and(|e| Instant::now() >= e)
+                        {
+                            app.clear_status_banner();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+
         if (self.verify_mode || self.bench_mode) && !self.verify_done {
             self.frame_count += 1;
             if self.frame_count >= 2 {
@@ -3880,9 +3968,9 @@ impl Render for KViewerApp {
                         "tb-search",
                         IconName::Search,
                         "본문 검색 · Ctrl+F",
-                        self.left_panel_open && self.left_tab == LeftPanelTab::Search,
+                        self.search_bar_open,
                         |t, w, cx| {
-                            if t.left_panel_open && t.left_tab == LeftPanelTab::Search {
+                            if t.search_bar_open {
                                 t.cancel_search(w, cx);
                             } else {
                                 t.open_search_panel(w, cx);
@@ -4453,7 +4541,9 @@ impl Render for KViewerApp {
                     .child(err)
                     .child(actions),
             );
-        } else if let Some(msg) = self.status_banner.clone() {
+        } else if self.status_banner_expires_at.is_none()
+            && let Some(msg) = self.status_banner.clone()
+        {
             let mut right_row = div().flex().items_center().gap_1();
             if self.last_deleted_bookmark.is_some() {
                 right_row = right_row.child(self.nav_btn(
@@ -4468,7 +4558,7 @@ impl Render for KViewerApp {
                 "st-x",
                 "닫기",
                 false,
-                |t, _, _| t.status_banner = None,
+                |t, _, _| t.clear_status_banner(),
                 cx,
             ));
             root = root.child(
@@ -4526,6 +4616,39 @@ impl Render for KViewerApp {
 
         if self.left_panel_open {
             root = root.child(panels::render_left_panel(self, cx));
+        }
+        if self.search_bar_open {
+            root = root.child(panels::render_floating_search_bar(self, cx));
+        }
+        if self.error_banner.is_none()
+            && self.status_banner_expires_at.is_some()
+            && let Some(msg) = self.status_banner.clone()
+        {
+            let toast_bottom = if is_focus { 18.0 } else { FOOTER_H + 14.0 };
+            root = root.child(
+                div()
+                    .id("transient-toast-wrap")
+                    .absolute()
+                    .bottom(px(toast_bottom))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("transient-toast")
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(bar_bg)
+                            .border_1()
+                            .border_color(accent)
+                            .text_xs()
+                            .text_color(heading)
+                            .occlude()
+                            .child(msg),
+                    ),
+            );
         }
         if self.settings_open {
             root = root.child(panels::render_settings_panel(self, cx));
@@ -4641,6 +4764,16 @@ fn remove_shortcut_at(settings: &mut Settings, cmd_id: &str, idx: usize) -> Opti
 fn reset_all_shortcuts(settings: &mut Settings) -> KeyMap {
     settings.keys = default_keybindings();
     KeyMap::from_settings(settings).0
+}
+
+fn should_cycle_on_search_submit(
+    raw_query: &str,
+    active_query: &str,
+    in_progress: bool,
+    has_results: bool,
+) -> bool {
+    let trimmed = raw_query.trim();
+    !trimmed.is_empty() && !in_progress && has_results && trimmed == active_query
 }
 
 fn find_adjacent_entry_index(len: usize, cur: usize, forward: bool) -> Option<usize> {
@@ -4841,9 +4974,9 @@ fn main() {
                                 a: 0.16,
                                 ..hex_to_hsla(&def_colors.text)
                             },
-                            Rc::new(move |q, _w, cx| {
+                            Rc::new(move |q, shift, _w, cx| {
                                 let _ = weak.update(cx, |app, cx| {
-                                    app.start_search(q, cx);
+                                    app.submit_search_or_cycle(q, shift, cx);
                                     cx.notify();
                                 });
                             }),
@@ -4867,7 +5000,7 @@ fn main() {
                                 a: 0.16,
                                 ..hex_to_hsla(&def_colors.text)
                             },
-                            Rc::new(move |q, w, cx| {
+                            Rc::new(move |q, _shift, w, cx| {
                                 let _ = weak_goto.update(cx, |app, cx| {
                                     app.submit_goto(q, w, cx);
                                     cx.notify();
@@ -5695,5 +5828,20 @@ mod tests {
         assert_eq!(find_adjacent_entry_index(3, 2, false), Some(1));
         assert_eq!(find_adjacent_entry_index(3, 2, true), None);
         assert_eq!(find_adjacent_entry_index(3, 5, true), None);
+    }
+
+    #[test]
+    fn floating_search_cycle_on_enter() {
+        assert!(should_cycle_on_search_submit("묵향", "묵향", false, true));
+        assert!(should_cycle_on_search_submit(
+            "  묵향  ",
+            "묵향",
+            false,
+            true
+        ));
+        assert!(!should_cycle_on_search_submit("무림", "묵향", false, true));
+        assert!(!should_cycle_on_search_submit("묵향", "묵향", true, true));
+        assert!(!should_cycle_on_search_submit("묵향", "묵향", false, false));
+        assert!(!should_cycle_on_search_submit("   ", "", false, true));
     }
 }

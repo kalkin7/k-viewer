@@ -197,7 +197,7 @@ impl SearchInputState {
     }
 }
 
-pub type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut Context<SearchInput>)>;
+pub type SubmitCallback = Rc<dyn Fn(String, bool, &mut Window, &mut Context<SearchInput>)>;
 pub type CancelCallback = Rc<dyn Fn(&mut Window, &mut Context<SearchInput>)>;
 
 pub struct SearchInput {
@@ -281,6 +281,10 @@ impl SearchInput {
     pub fn clear(&mut self, window: &Window) {
         self.state.clear();
         window.notify_text_input_changed(&self.focus_handle);
+    }
+
+    pub fn select_all(&mut self) {
+        self.state.select_all();
     }
 }
 
@@ -496,7 +500,7 @@ impl Render for SearchInput {
                         if this.state.should_submit_on_enter() {
                             let cb = Rc::clone(&this.on_submit);
                             let q = this.state.text.clone();
-                            cb(q, w, cx);
+                            cb(q, ks.modifiers.shift, w, cx);
                         }
                     }
                     "escape" => {

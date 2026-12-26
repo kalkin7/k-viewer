@@ -593,59 +593,7 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
             col
         }
         LeftPanelTab::Search => {
-            app.search_input.update(cx, |input, _| {
-                input.set_colors(bg, ink, muted, accent, line);
-            });
-            let mut col = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(app.search_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(small_btn(
-                            "sr-run",
-                            "검색",
-                            true,
-                            ink,
-                            accent,
-                            |this, _, cx| {
-                                let q = this.search_input.read(cx).text().to_string();
-                                this.start_search(q, cx);
-                            },
-                            cx,
-                        ))
-                        .child(small_btn(
-                            "sr-prev",
-                            "이전",
-                            false,
-                            ink,
-                            accent,
-                            |this, _, _| this.cycle_search_hit(false),
-                            cx,
-                        ))
-                        .child(small_btn(
-                            "sr-next",
-                            "다음",
-                            false,
-                            ink,
-                            accent,
-                            |this, _, _| this.cycle_search_hit(true),
-                            cx,
-                        ))
-                        .child(small_btn(
-                            "sr-cancel",
-                            "취소",
-                            false,
-                            muted,
-                            accent,
-                            |this, w, cx| this.cancel_search(w, cx),
-                            cx,
-                        )),
-                );
+            let mut col = div().flex().flex_col().gap_2();
 
             if app.search_in_progress {
                 col = col.child(
@@ -777,6 +725,7 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                         .hover(|s| s.bg(Hsla { a: 0.10, ..accent }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_to_search_hit(i, true);
+                            this.left_panel_open = false;
                             cx.notify();
                         }))
                         .child(
@@ -907,7 +856,11 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                     app.left_tab == LeftPanelTab::Search,
                     ink,
                     accent,
-                    |this, w, cx| this.open_search_panel(w, cx),
+                    |this, w, cx| {
+                        this.left_tab = LeftPanelTab::Search;
+                        this.left_panel_open = true;
+                        this.open_search_panel(w, cx);
+                    },
                     cx,
                 )),
         )
@@ -2577,4 +2530,148 @@ pub fn render_goto_overlay(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> im
         .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(card)
         .into_any_element()
+}
+
+pub fn render_floating_search_bar(
+    app: &KViewerApp,
+    cx: &mut Context<KViewerApp>,
+) -> impl IntoElement {
+    let colors = app.settings.theme.active_colors();
+    let bar_bg = theme_bar_bg(app.settings.theme.preset, &colors);
+    let bg = hex_to_hsla(&colors.background);
+    let ink = hex_to_hsla(&colors.text);
+    let muted = hex_to_hsla(&colors.muted);
+    let accent = theme_accent(app.settings.theme.preset);
+    let line = Hsla { a: 0.16, ..ink };
+
+    app.search_input.update(cx, |input, _| {
+        input.set_colors(bg, ink, muted, accent, line);
+    });
+
+    let count_label = if app.search_in_progress {
+        "검색 중...".to_string()
+    } else if !app.search_query.is_empty() {
+        if app.search_results.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                app.search_active_idx.map(|i| i + 1).unwrap_or(1),
+                app.search_results.len()
+            )
+        }
+    } else {
+        String::new()
+    };
+
+    let list_open = app.left_panel_open && app.left_tab == LeftPanelTab::Search;
+    let mut main_row = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().flex_1().min_w_0().child(app.search_input.clone()));
+
+    if !count_label.is_empty() {
+        main_row = main_row.child(
+            div()
+                .px_1()
+                .text_xs()
+                .text_color(muted)
+                .whitespace_nowrap()
+                .child(count_label),
+        );
+    }
+
+    main_row = main_row
+        .child(small_btn(
+            "fsr-prev",
+            "▲",
+            false,
+            ink,
+            accent,
+            |this, _, _| this.cycle_search_hit(false),
+            cx,
+        ))
+        .child(small_btn(
+            "fsr-next",
+            "▼",
+            false,
+            ink,
+            accent,
+            |this, _, _| this.cycle_search_hit(true),
+            cx,
+        ))
+        .child(small_btn(
+            "fsr-list",
+            "목록",
+            list_open,
+            ink,
+            accent,
+            |this, _, _| this.toggle_search_results_list(),
+            cx,
+        ))
+        .child(small_btn(
+            "fsr-close",
+            "×",
+            false,
+            muted,
+            accent,
+            |this, w, cx| this.cancel_search(w, cx),
+            cx,
+        ));
+
+    let mut box_el = div()
+        .id("floating-search-bar")
+        .absolute()
+        .top(px(app.top_chrome_height() + 8.0))
+        .right(px(16.0))
+        .w(px(450.0))
+        .max_w(px(520.0))
+        .p_2()
+        .rounded_lg()
+        .bg(bar_bg)
+        .border_1()
+        .border_color(line)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .occlude()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(main_row);
+
+    if app.search_results.is_empty()
+        && !app.search_in_progress
+        && app.settings.text.search_history
+        && !app.search_history_items.is_empty()
+        && !list_open
+    {
+        let mut chips = div().flex().flex_wrap().items_center().gap_1().pt_1();
+        for (i, hq) in app.search_history_items.iter().take(5).enumerate() {
+            let q_run = hq.clone();
+            chips = chips.child(
+                div()
+                    .id(("fsr-hq", i))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(line)
+                    .text_xs()
+                    .text_color(ink)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(accent).text_color(accent))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run_search_from_history(q_run.clone(), w, cx);
+                        cx.notify();
+                    }))
+                    .child(hq.clone()),
+            );
+        }
+        box_el = box_el.child(chips);
+    }
+
+    box_el.into_any_element()
 }
