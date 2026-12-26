@@ -4880,6 +4880,7 @@ fn main() {
                                 });
                             }),
                         )
+                        .with_id("goto-input-box")
                         .with_placeholder("줄 번호(예: 1200) 또는 위치(예: 45%)")
                     });
                     KViewerApp::new(

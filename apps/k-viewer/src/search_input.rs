@@ -208,6 +208,7 @@ pub struct SearchInput {
     pub muted: Hsla,
     pub accent: Hsla,
     pub border: Hsla,
+    id: SharedString,
     placeholder: SharedString,
     last_bounds: Option<Bounds<Pixels>>,
     on_submit: SubmitCallback,
@@ -234,11 +235,17 @@ impl SearchInput {
             muted,
             accent,
             border,
+            id: SharedString::from("search-input-box"),
             placeholder: SharedString::from("검색어 입력 (한글 IME)"),
             last_bounds: None,
             on_submit,
             on_cancel,
         }
+    }
+
+    pub fn with_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.id = id.into();
+        self
     }
 
     pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
@@ -420,7 +427,7 @@ impl Render for SearchInput {
         let _ = std::mem::size_of::<TextRun>();
 
         div()
-            .id("search-input-box")
+            .id(self.id.clone())
             .relative()
             .track_focus(&self.focus_handle)
             .w_full()
@@ -443,14 +450,22 @@ impl Render for SearchInput {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                // Always block reader shortcuts (Space, arrows, digits) while search box is focused (T08).
-                cx.stop_propagation();
                 let ks = &ev.keystroke;
-                let key = ks.key.to_ascii_lowercase();
-                if this.state.is_composing() {
+                // Only stop propagation for non-character editing/control keys.
+                // On Windows, stopping propagation causes translate_accelerator to skip
+                // TranslateMessage(), which suppresses WM_CHAR for English, digits, symbols, and Space.
+                // KViewerApp::handle_key_down already returns early while an input is focused.
+                if !should_consume_keydown_in_input(
+                    this.state.is_composing(),
+                    ks.modifiers.control,
+                    ks.modifiers.alt,
+                    &ks.key,
+                ) {
                     return;
                 }
-                if ks.modifiers.control {
+                cx.stop_propagation();
+                let key = ks.key.to_ascii_lowercase();
+                if ks.modifiers.control && !ks.modifiers.alt {
                     match key.as_str() {
                         "a" => {
                             this.state.select_all();
@@ -512,15 +527,47 @@ impl Render for SearchInput {
                         this.state.move_end();
                         cx.notify();
                     }
-                    _ => {
-                        // On Windows, gpui_platform_windows runs TranslateMessage so WM_CHAR
-                        // already delivers printable keys through EntityInputHandler::replace_text_in_range.
-                    }
+                    _ => {}
                 }
             }))
             .child(label_el)
             .child(div().absolute().inset_0().child(ime_layer))
     }
+}
+
+/// Returns true only for non-character editing/control keys that `SearchInput::on_key_down`
+/// handles directly and should stop from bubbling/calling `TranslateMessage`.
+/// Printable keys (English, digits, symbols, Space) and active IME composition keys MUST
+/// return `false` so `gpui_platform_windows` runs `TranslateMessage` -> `WM_CHAR` / IME.
+pub fn should_consume_keydown_in_input(
+    is_composing: bool,
+    ctrl: bool,
+    alt: bool,
+    key: &str,
+) -> bool {
+    if is_composing {
+        return false;
+    }
+    if ctrl && !alt {
+        return true;
+    }
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "enter"
+            | "return"
+            | "escape"
+            | "backspace"
+            | "delete"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "up"
+            | "down"
+            | "pageup"
+            | "pagedown"
+            | "tab"
+    )
 }
 
 trait ComposeStyleExt: Styled + Sized {
@@ -566,5 +613,49 @@ mod tests {
         assert_eq!(st.offset_to_utf16("가".len()), 1);
         assert_eq!(st.offset_to_utf16("가😀".len()), 3);
         assert_eq!(st.offset_from_utf16(3), "가😀".len());
+    }
+
+    #[test]
+    fn windows_wm_char_keys_are_not_consumed_in_keydown() {
+        // Printable keys must propagate so Windows calls TranslateMessage -> WM_CHAR.
+        for key in ["a", "Z", "0", "5", " ", "space", "%", "-", "."] {
+            assert!(
+                !should_consume_keydown_in_input(false, false, false, key),
+                "printable key {key:?} must not be consumed in on_key_down"
+            );
+        }
+        // AltGr combinations (Ctrl+Alt) must also pass through for character translation.
+        assert!(!should_consume_keydown_in_input(false, true, true, "q"));
+
+        // Any key during active IME composition must not be consumed.
+        for key in ["enter", "backspace", "left", "a", "space"] {
+            assert!(!should_consume_keydown_in_input(true, false, false, key));
+        }
+
+        // Control/editing keys must be consumed when not composing.
+        for key in [
+            "enter",
+            "return",
+            "escape",
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "home",
+            "end",
+            "up",
+            "down",
+            "pageup",
+            "pagedown",
+            "tab",
+        ] {
+            assert!(
+                should_consume_keydown_in_input(false, false, false, key),
+                "editing key {key:?} must be consumed"
+            );
+        }
+        for key in ["a", "c", "v"] {
+            assert!(should_consume_keydown_in_input(false, true, false, key));
+        }
     }
 }
