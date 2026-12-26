@@ -1,15 +1,15 @@
-# k-viewer v0.1.0 검증표 (`T01`–`T23`)
+# k-viewer v0.1.1 검증표 (`T01`–`T23`)
 
 최종 갱신: 2026-12-26 · 환경: Windows 11 Pro (`10.0.26300`), RTX 5060 Ti, `3840×2160 / 150% / 120Hz`, `rustc 1.101.0`, `gpui = "=0.3.0"`.
 
 상태 구분:
-- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 66개, 2차 독립 리뷰 `PASS` @ `b403dca`)
+- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 67개, `v0.1.1`)
 - **릴리스 실측 통과**: `target\release\k-viewer.exe` 또는 ZIP 추출 포터블 실행으로 통과
 - **수동·환경별 미검증**: 현재 자동화 환경에서 사람 육안 또는 별도 하드웨어가 필요해 미실행으로 분리 기록
 
 | ID | 항목 | 상태 | 근거 / 명령 | 비고 및 수동 확인 절차 |
 |---|---|---|---|---|
-| T01 | 다중 인코딩(UTF-8/BOM, UTF-16 LE/BE, CP949)·청크 경계 | 자동 통과 | `formats::tests::t01_all_encodings_decode_identically_without_bom_or_replacement`, `t01_chunk_boundary_splits_multibyte_and_crlf_cleanly` | 수동으로 UI 인코딩 버튼 순환 체감 권장 |
+| T01 | 다중 인코딩(UTF-8/BOM, UTF-16 LE/BE, CP949)·청크·64 KiB 샘플 경계 | 자동 통과 + 실파일 스모크 통과 | `formats::tests::t01_all_encodings_*`, `t01_chunk_boundary_*`, `t01_sample_boundary_split_in_cp949_and_utf8_bom_is_confident` | `v0.1.1`: 실제 485 KiB CP949 소설(`65,535`바이트 경계 분할) 오탐 수정 및 읽기 전용 스모크 통과 |
 | T02 | 빈 파일·단일 글자·10만 자·조합형·이모지·긴 URL (320/1200) | 자동 통과 | `formats::tests::t02_edge_inputs_decode_cleanly`, `layout::tests::t02_single_page_pagination_handles_edges_at_320_and_1200`, `t02_100k_no_newline_makes_clean_forward_progress` | — |
 | T03 | 1만 문단 한 쪽·두 쪽 전진/역진 및 홀수 끝 무가짜 빈 쪽 | 자동 통과 | `layout::tests::t03_single_and_spread_cover_all_paragraphs_without_fake_blank_page` | — |
 | T04 | 책갈피 위치 유지(크기·폭·모드 전환·재시작) | 자동 통과 / 일부 수동 미검증 | `layout::tests::t04_bookmark_anchor_survives_font_resize_width_and_mode_switches`, `store::history::tests::t04_bookmarks_deduplicate_persist_and_undo_delete` | 실제 100%→150% 다중 모니터 이동 시 글자 선명도는 수동 확인 필요 |
@@ -35,9 +35,9 @@
 
 ## 배포 패키지 및 깨끗한 실행 검증
 
-- 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, `7,565,140 bytes`)
-- SHA256: `4974820bfcc4877c0953376fedb51d4db0aedaa6f3a1c54cbdac976e75afa83b`
-- `k-viewer.exe`: `18.51 MiB` (`19,407,872 bytes`, PE Subsystem = `2` `Windows GUI`)
+- 패키지: `dist/k-viewer-0.1.1-windows-x64.zip` (`7.81 MiB`, `8,192,297 bytes`)
+- SHA256: `cc6bb4744583106bd4a46a441eb5ccf57fdc2c6eafe4d65506b3c13a5d4690c1`
+- `k-viewer.exe`: `19.87 MiB` (`20,833,280 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
 - 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증:
   - `k-viewer.exe --version` → `k-viewer 0.1.0`
   - `k-viewer.exe --m2-verify .\samples\한글 소설.txt` → `exit=0`, `340.58 ms`

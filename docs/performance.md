@@ -6,6 +6,12 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## v0.1.1 패키징 및 스모크 기록 (2026-12-26)
+- 실행 파일 크기: `19.87 MiB` (`20,833,280 bytes`, `target\release\k-viewer.exe`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 10종 아이콘 포함)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.1-windows-x64.zip` (`7.81 MiB`, `8,192,297 bytes`)
+- 패키지 SHA256: `cc6bb4744583106bd4a46a441eb5ccf57fdc2c6eafe4d65506b3c13a5d4690c1`
+- 스모크(`--m2-verify`): `한글 소설.txt` **`288.53 ms`** (`exit=0`, 커스텀 아이콘 PNG 로드 포함), `묵향 01권-cleaned.txt` (`673,477` UTF-8 bytes) **`282.64 ms`** (`exit=0`, 원본 해시 불변)
+
 ## M6 최종 릴리스 벤치마크 및 패키징 기록 (2026-12-26 · `b403dca` 재패키징)
 - 실행 파일 크기: `18.51 MiB` (`19,407,872 bytes`, `target\release\k-viewer.exe`, PE Subsystem = `2` `Windows GUI`)
 - 배포 ZIP 패키지: `dist/k-viewer-0.1.0-windows-x64.zip` (`7.21 MiB`, `7,565,140 bytes`)

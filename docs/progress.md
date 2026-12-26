@@ -1,5 +1,27 @@
 # k-viewer 진행 기록
 
+## v0.1.1 패치 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **인코딩 64 KiB 샘플 경계 오탐 수정 (`65fb1e6`, `crates/formats/src/lib.rs`)**:
+  - `decode_probe_non_eof(enc, bytes)`(`last = false`)를 추가해 `UTF-8 BOM`, `BOM 없는 UTF-16`(짝수 정렬), `CP949(EUC_KR)` 샘플 끝 분할 멀티바이트 문자를 오류로 오판하지 않도록 수정(실제 파일 끝 손상 바이트 경고는 `stream_decode()`에서 유지).
+  - 회귀 테스트 `t01_sample_boundary_split_in_cp949_and_utf8_bom_is_confident` 추가.
+- **커스텀 앱 아이콘 적용 (`4d099dc`, `apps/k-viewer/`)**:
+  - `assets/k-viewer.ico`(16–256px 10종 32비트 ICO), `assets/icons/k-viewer.png`(256×256 추출 PNG), `assets/k-viewer.rc`(`1 ICON "k-viewer.ico"`), `build.rs`(Windows SDK `rc.exe` 링크) 추가.
+  - 탐색기 실행 파일 아이콘, 창·작업 표시줄·Alt+Tab(`gpui_platform_windows::load_icon`), 커스텀 타이틀바 좌측 로고(`render_app_icon`)에 모두 적용.
+- **버전 동기화 (`v0.1.1`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.1`, 외부 의존성 변경 0건), `THIRD_PARTY_NOTICES.md`, `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md` 갱신.
+
+### 검증 결과 (`v0.1.1`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **67개**: `reader-core` 18, `formats` 16, `layout` 12, `store` 7, `k-viewer` 14)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`19.87 MiB`**, PE Subsystem = `2` `Windows GUI`, `.rsrc` 리소스 섹션 확인)
+- `k-viewer.exe --version` → `k-viewer 0.1.1`
+- 배포 패키지: `dist/k-viewer-0.1.1-windows-x64.zip` (`7.81 MiB` / `8,192,297 bytes`, SHA256 `cc6bb4744583106bd4a46a441eb5ccf57fdc2c6eafe4d65506b3c13a5d4690c1`)
+
+---
+
 ## 독립 리뷰 수정 및 2차 재리뷰 통과 (완료 · 2026-12-26 · 커밋 `b403dca`)
 
 ### 1차 독립 리뷰 판정 및 수정 사항 (`CHANGES_REQUESTED` → `b403dca` 수정 → 2차 `PASS`)
