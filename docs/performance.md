@@ -7,10 +7,10 @@
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
 ## v0.1.6 패키징 및 스모크 기록 (2026-12-26)
-- 실행 파일 크기: `20.80 MiB` (`21,811,712 bytes`, `target\release\k-viewer.exe`)
-- 배포 ZIP 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB`, `8,485,174 bytes`)
-- 패키지 SHA256: `1b921c5412429ecc19d2dca6e5cafb3363b9cca5f6230d7e741d41c12770d5a4`
-- 깨끗한 포터블 스모크(`--instance kv-v016-clean-smoke --m2-verify`, `한글 소설.txt`): `startup_to_first_body_ms: 291.96 ms` (`wall_ms: 369.66 ms`, `exit=0`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인)
+- 실행 파일 크기: `20.80 MiB` (`21,810,688 bytes`, `target\release\k-viewer.exe`)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB`, `8,484,956 bytes`)
+- 패키지 SHA256: `680311d3c315225c908b26b2174c77bca83666043287921114980018aff11186`
+- 깨끗한 포터블 스모크(`--instance kv-v016-clean-smoke2 --m2-verify`, `한글 소설.txt`): `startup_to_first_body_ms: 292.14 ms` (`wall_ms: 369.73 ms`, `exit=0`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인)
 
 ## v0.1.5 패치 패키징 및 스모크 기록 (2026-12-26)
 - 실행 파일 크기: `20.76 MiB` (`21,768,192 bytes`, `target\release\k-viewer.exe`)

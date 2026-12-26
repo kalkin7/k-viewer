@@ -35,11 +35,11 @@
 
 ## 배포 패키지 및 깨끗한 실행 검증
 
-- 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB`, `8,485,174 bytes`)
-- SHA256: `1b921c5412429ecc19d2dca6e5cafb3363b9cca5f6230d7e741d41c12770d5a4`
-- `k-viewer.exe`: `20.80 MiB` (`21,811,712 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
-- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.6`, `--instance kv-v016-clean-smoke`):
+- 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB`, `8,484,956 bytes`)
+- SHA256: `680311d3c315225c908b26b2174c77bca83666043287921114980018aff11186`
+- `k-viewer.exe`: `20.80 MiB` (`21,810,688 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
+- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.6`, `--instance kv-v016-clean-smoke2`):
   - `k-viewer.exe --version` → `k-viewer 0.1.6`
-  - `k-viewer.exe --instance kv-v016-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 291.96` (`wall_ms: 369.66`)
+  - `k-viewer.exe --instance kv-v016-clean-smoke2 --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 292.14` (`wall_ms: 369.73`)
   - 포터블 `data\settings.json` 및 `data\history.sqlite3` 자동 생성 확인
 - 외부 라이선스(`THIRD_PARTY_NOTICES.md`): Windows x64 빌드 그래프 **344개 크레이트, 카피레프트 0건** (`sevenz-rust2` Apache-2.0 포함)

@@ -1056,9 +1056,8 @@ impl KViewerApp {
         self.error_banner = None;
         self.last_failed_path = None;
         if encoding_warning {
-            self.status_banner = Some(
-                "인코딩 판별이 불확실하거나 대체 문자가 있습니다. 하단 인코딩 버튼으로 변경해 보세요."
-                    .into(),
+            self.set_persistent_status(
+                "인코딩 판별이 불확실하거나 대체 문자가 있습니다. 하단 인코딩 버튼으로 변경해 보세요.",
             );
         }
         if let Ok(mut st) = self.layout_state.lock() {
@@ -1243,9 +1242,8 @@ impl KViewerApp {
         self.error_banner = None;
         self.last_failed_path = None;
         if encoding_warning {
-            self.status_banner = Some(
-                "인코딩 판별이 불확실하거나 대체 문자가 있습니다. 하단 인코딩 버튼으로 변경해 보세요."
-                    .into(),
+            self.set_persistent_status(
+                "인코딩 판별이 불확실하거나 대체 문자가 있습니다. 하단 인코딩 버튼으로 변경해 보세요.",
             );
         }
         self.toc_display_limit = 200;
@@ -1416,6 +1414,9 @@ impl KViewerApp {
         self.search_display_limit = 100;
         self.search_origin_anchor = None;
         self.search_confirmed = false;
+        if self.left_panel_open && self.left_tab == LeftPanelTab::Search {
+            self.left_panel_open = false;
+        }
     }
 
     pub fn refresh_bookmarks(&mut self) {
@@ -2235,6 +2236,7 @@ impl KViewerApp {
             let next_entry = catalog.entries[next_i].clone();
             let prev_idx = self.active_tab;
             let tabs_before = self.tabs.len();
+            let banner_gen_before = self.status_banner_gen;
             if !self.open_zip_txt_entry(
                 catalog.kind,
                 &zs.zip_path,
@@ -2251,7 +2253,11 @@ impl KViewerApp {
                 }
                 self.save_session_tabs_now();
             }
-            self.set_transient_status(format!("파일 이동: {}", next_entry.display_name));
+            if self.status_banner_gen == banner_gen_before
+                || self.status_banner_expires_at.is_some()
+            {
+                self.set_transient_status(format!("파일 이동: {}", next_entry.display_name));
+            }
             return true;
         }
 
@@ -2286,6 +2292,7 @@ impl KViewerApp {
         let target_name = target.name.clone();
         let prev_idx = self.active_tab;
         let tabs_before = self.tabs.len();
+        let banner_gen_before = self.status_banner_gen;
         self.error_banner = None;
 
         let is_archive = target_path
@@ -2333,7 +2340,9 @@ impl KViewerApp {
             }
             self.save_session_tabs_now();
         }
-        if let Some(title) = self.active_tab_ref().map(|t| t.title.clone()) {
+        if (self.status_banner_gen == banner_gen_before || self.status_banner_expires_at.is_some())
+            && let Some(title) = self.active_tab_ref().map(|t| t.title.clone())
+        {
             self.set_transient_status(format!("파일 이동: {title}"));
         }
         true
