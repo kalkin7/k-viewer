@@ -1,4 +1,4 @@
-# k-viewer v0.1.3
+# k-viewer v0.1.4
 
 Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT License).
 
@@ -25,7 +25,7 @@ Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT License
 
 ## 실행 방법 (일반 / 포터블)
 
-1. `k-viewer-0.1.3-windows-x64.zip`을 원하는 폴더에 압축 해제합니다.
+1. `k-viewer-0.1.4-windows-x64.zip`을 원하는 폴더에 압축 해제합니다.
 2. **일반 모드**: `k-viewer.exe`를 실행합니다. 설정과 기록은 `%LOCALAPPDATA%\k-viewer\`에 저장됩니다.
 3. **포터블 모드**: `k-viewer.exe` 옆에 빈 파일 `portable.flag`를 만들면 실행 파일 옆 `data\` 폴더에 저장됩니다.
 4. 파일 인자 실행 또는 탐색기 드래그 앤 드롭을 지원합니다.
@@ -93,7 +93,7 @@ pwsh -File scripts/package-windows.ps1
 ## 라이선스 및 외부 고지
 
 - 자체 코드: [MIT License](LICENSE)
-- 외부 의존성 고지(Windows x64 빌드 그래프 341개 크레이트, 카피레프트 0건): [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- 외부 의존성 고지(Windows x64 빌드 그래프 344개 크레이트, 카피레프트 0건): [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 문서
 

@@ -6,6 +6,12 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## v0.1.4 패키징 및 스모크 기록 (2026-12-26)
+- 실행 파일 크기: `20.75 MiB` (`21,760,512 bytes`, `target\release\k-viewer.exe`, `sevenz-rust2` 순수 Rust 7z 해제 포함)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.4-windows-x64.zip` (`8.08 MiB`, `8,474,846 bytes`)
+- 패키지 SHA256: `a4731fe6272f3196d938fdf1416dd44989ec610d47cc65acc6bcb26b118cf074`
+- 깨끗한 포터블 스모크(`--instance kv-v014-clean-smoke --m2-verify`, `한글 소설.txt`): `startup_to_first_body_ms: 263.55 ms` (`wall_ms: 337.53 ms`, `exit=0`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인)
+
 ## v0.1.3 패키징 및 스모크 기록 (2026-12-26)
 - 실행 파일 크기: `20.09 MiB` (`21,061,632 bytes`, `target\release\k-viewer.exe`)
 - 배포 ZIP 패키지: `dist/k-viewer-0.1.3-windows-x64.zip` (`7.85 MiB`, `8,228,754 bytes`)

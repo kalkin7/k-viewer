@@ -41,6 +41,7 @@ $directDeps = @(
     @{ Name = "serde_json"; Note = "settings.json / state.json 처리" },
     @{ Name = "thiserror"; Note = "구조화된 도메인 오류 타입" },
     @{ Name = "percent-encoding"; Note = "EPUB 내부 경로 퍼센트 디코딩" },
+    @{ Name = "sevenz-rust2"; Note = "순수 Rust 7z 아카이브 내부 TXT 해제 (Apache-2.0)" },
     @{ Name = "windows-sys"; Note = "Windows Single Instance Mutex/Named Pipe IPC 바인딩" }
 )
 
@@ -49,7 +50,7 @@ $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("")
 [void]$sb.AppendLine("이 문서는 ``scripts/generate-notices.ps1``로 ``Cargo.lock`` 기반 ``cargo metadata``에서 자동 생성됩니다.")
 [void]$sb.AppendLine("")
-[void]$sb.AppendLine("- 프로젝트 버전: ``0.1.3``")
+[void]$sb.AppendLine("- 프로젝트 버전: ``0.1.4``")
 [void]$sb.AppendLine("- 대상 플랫폼: ``$TargetPlatform``")
 [void]$sb.AppendLine("- 외부 크레이트 수: **$($pkgs.Count)개**")
 [void]$sb.AppendLine("- 카피레프트(GPL/LGPL/AGPL/SSPL) 감지: **$($copyleftHits.Count)건**")

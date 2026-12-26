@@ -2,7 +2,7 @@
 
 이 문서는 `scripts/generate-notices.ps1`로 `Cargo.lock` 기반 `cargo metadata`에서 자동 생성됩니다.
 
-- 프로젝트 버전: `0.1.3`
+- 프로젝트 버전: `0.1.4`
 - 대상 플랫폼: `x86_64-pc-windows-msvc`
 - 외부 크레이트 수: **344개**
 - 카피레프트(GPL/LGPL/AGPL/SSPL) 감지: **0건**
@@ -27,6 +27,7 @@
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | settings.json / state.json 처리 |
 | `thiserror` | `2.0.24` | `MIT OR Apache-2.0` | 구조화된 도메인 오류 타입 |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | EPUB 내부 경로 퍼센트 디코딩 |
+| `sevenz-rust2` | `0.20.2` | `Apache-2.0` | 순수 Rust 7z 아카이브 내부 TXT 해제 (Apache-2.0) |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | Windows Single Instance Mutex/Named Pipe IPC 바인딩 |
 
 ## 라이선스 분포 요약

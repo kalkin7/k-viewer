@@ -1,5 +1,31 @@
 # k-viewer 진행 기록
 
+## v0.1.4 마이너 업데이트 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **이지뷰어 비교 분석 기반 8개 독서 편의 기능 추가 (`14fdacf`)**:
+  - **폴더·아카이브 이전/다음 파일 바로 열기 (`Alt+PageUp` / `Alt+PageDown`)**: 압축(ZIP/7Z) 내부 인접 항목 우선 이동 후 같은 폴더 자연 정렬 지원 파일(`.txt`/`.epub`/`.zip`/`.7z`) 순회, `text.next_file_at_end` 옵션 추가.
+  - **위치/줄 이동 모달 (`Ctrl+G`)**: `parse_goto_input`(`1200`, `1200줄`, `L1200`, `#1200`, `45%`) 및 `line_number_to_byte_offset`, `.occlude()` 적용 중앙 오버레이 모달 및 한글 IME 안전 입력창 연동.
+  - **마우스 휠 즉시 조절**: `Shift+휠`(행간 `±0.1배`, `1.1–2.5`), `Ctrl+Shift+휠`(자간 `±0.1px`, `-1.0–5.0`), `Ctrl+휠`(글자 크기 `±1px`) 분리 처리 및 즉시 저장.
+  - **검색어 히스토리 (SQLite `schema_version = 2`)**: `search_history` 테이블(MRU, 최대 50개, 개별/전체 삭제, `clear_history()` 연동), 좌측 `검색` 패널 칩 UI 및 `text.search_history` ON/OFF 토글.
+  - **EPUB 후리가나·루비(`<ruby>` / `<rt>` / `<rp>`)**: `<rp>` 생략 및 `<rt>` 위첨자 괄호 표기(`漢字(かんじ)`, `無林(무림)`) 렌더링.
+  - **순수 Rust `.7z` 무해제 TXT 지원 (`sevenz-rust2` `0.20.2`, Apache-2.0)**: `crates/formats/src/sevenz_txt.rs`, `T06` 보안 한도 재사용, 솔리드 블록 비대상 스택 드레인, 암호화/중첩 압축 차단, `7z:<blake3>:<idx>:<path>` `BookKey` 및 `|7z|` 가상 경로 격리·세션 복원 연동.
+  - **책갈피 정렬 (`최신순` / `문서 위치순`)**: `text.bookmark_sort`(`date_desc`/`position_asc`) 토글 및 즉시 재정렬.
+  - **전체 화면 해제 시 직전 창 상태 복원**: `F11`·`Esc`·하단 버튼 진입 시 `is_maximized()` 보존, 해제 시 최대화 복원(`zoom_window`), `state.json` 비전체 화면 원칙(`T18`) 유지.
+- **버전 동기화 (`v0.1.4`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.4`, `14fdacf`에서 `sevenz-rust2` 계열 3개 순수 Rust 크레이트만 추가), `THIRD_PARTY_NOTICES.md`(344개 크레이트, 카피레프트 0건, `sevenz-rust2` 직접 의존성 등재), `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md`, `apps/k-viewer/src/main.rs` 모듈 주석 갱신.
+
+### 검증 결과 (`v0.1.4`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **79개**: `reader-core` 21, `formats` 20, `layout` 12, `store` 8, `k-viewer` 18)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`20.75 MiB`** / `21,760,512 bytes`)
+- `k-viewer.exe --version` → `k-viewer 0.1.4`
+- 배포 패키지: `dist/k-viewer-0.1.4-windows-x64.zip` (`8.08 MiB` / `8,474,846 bytes`, SHA256 `a4731fe6272f3196d938fdf1416dd44989ec610d47cc65acc6bcb26b118cf074`)
+- 깨끗한 임시 폴더 포터블 스모크(`--instance kv-v014-clean-smoke --m2-verify`, `portable.flag`) → `exit=0`, `startup_to_first_body_ms: 263.55`, `wall_ms: 337.53`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인
+
+---
+
 ## v0.1.3 마이너 업데이트 (완료 · 2026-12-26)
 
 ### 완료한 항목
