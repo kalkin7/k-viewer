@@ -2,7 +2,7 @@
 
 이 문서는 `scripts/generate-notices.ps1`로 `Cargo.lock` 기반 `cargo metadata`에서 자동 생성됩니다.
 
-- 프로젝트 버전: `0.1.2`
+- 프로젝트 버전: `0.1.3`
 - 대상 플랫폼: `x86_64-pc-windows-msvc`
 - 외부 크레이트 수: **341개**
 - 카피레프트(GPL/LGPL/AGPL/SSPL) 감지: **0건**

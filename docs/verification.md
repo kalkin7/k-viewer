@@ -1,9 +1,9 @@
-# k-viewer v0.1.2 검증표 (`T01`–`T23`)
+# k-viewer v0.1.3 검증표 (`T01`–`T23`)
 
 최종 갱신: 2026-12-26 · 환경: Windows 11 Pro (`10.0.26300`), RTX 5060 Ti, `3840×2160 / 150% / 120Hz`, `rustc 1.101.0`, `gpui = "=0.3.0"`.
 
 상태 구분:
-- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 70개, `v0.1.2`)
+- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 71개, `v0.1.3`)
 - **릴리스 실측 통과**: `target\release\k-viewer.exe` 또는 ZIP 추출 포터블 실행으로 통과
 - **수동·환경별 미검증**: 현재 자동화 환경에서 사람 육안 또는 별도 하드웨어가 필요해 미실행으로 분리 기록
 
@@ -23,7 +23,7 @@
 | T12 | TXT 회차 긍정 6개·부정 제외, 재탐색 시 위치 유지 | 자동 통과 | `reader_core::chapters::tests::t12_*`, `k_viewer::tests::t12_txt_chapter_rescan_keeps_position_and_maps_cleaned_view` | — |
 | T13 | ZIP TXT 자연 정렬(`2화 < 10화`), 단일 즉시 열기, 위치·책갈피 격리 | 자동 통과 + 릴리스 실측 통과 | `formats::zip_txt::tests::t13_*`, `k_viewer::tests::t13_zip_txt_bookkey_isolation_and_single_open_end_to_end`, `k-viewer.exe --m2-verify` 단일 TXT ZIP(`296.60 ms`) | 다중 TXT ZIP 선택 오버레이 및 CP949 후보 전환 GUI 수동 확인 권장 |
 | T14 | 글꼴(바탕/맑은 고딕), 받침·한자·이모지·테마 3종 가독성 | 수동·환경별 미검증 | M0 DirectWrite 정확 매칭(`exact_match=true`, 설치 글꼴 393종) 확인 | 16/20/28px × 100/125/150/200% 배율 실제 스크린샷 육안 판단 필요 |
-| T15 | `settings.default.json`·스키마·외부 수정·색상 변경 비재배치·단축키 편집 | 자동 통과 | `k_viewer::tests::t15_settings_default_and_schema_json_and_color_only_preserves_layout_key`, `k_viewer::tests::shortcut_assign_conflict_remove_and_reset`, `reader_core::tests::all_commands_match_default_keybindings_and_actions`, `format_keystroke_spec_round_trips_with_key_combo`, `store::settings::tests::t15_*`, `slot_deletion_clamping_and_partial_recovery` | `v0.1.2`: 인앱 `단축키` 탭·충돌/해제/복원·`Space` 정규화 수정·`raw_root["keys"]` 전체 교체 반영 |
+| T15 | `settings.default.json`·스키마·외부 수정·색상 변경 비재배치·단축키 편집·시작 동작 | 자동 통과 | `k_viewer::tests::t15_settings_default_and_schema_json_and_color_only_preserves_layout_key`, `k_viewer::tests::shortcut_assign_conflict_remove_and_reset`, `k_viewer::tests::startup_behavior_settings_and_session_restore_targets`, `reader_core::tests::all_commands_match_default_keybindings_and_actions`, `format_keystroke_spec_round_trips_with_key_combo`, `store::settings::tests::t15_*`, `slot_deletion_clamping_and_partial_recovery` | `v0.1.3`: `startup`(`start_screen`/`restore_last`) 설정·세션 복원 필터·단축키 헬퍼 충돌/별칭 중복 방지 반영 |
 | T16 | 연속 100회 페이지 넘김 지연 및 1 MiB/50 MiB 시작·메모리 | 릴리스 실측 통과 / 스크롤·GPU 수동 미검증 | `k-viewer.exe --m6-bench` (`miss p95 0.187 ms`, `hit p95 0.019 ms`), 1 MiB 10회 중앙값 `338.85 ms`, 50 MiB 3회 `424.68–481.49 ms` | 30초 연속 스크롤 프레임 간격(`p95 18ms`), 1080p 내장 그래픽, GPU 엔진 추적 미측정 |
 | T17 | 좌우 클릭 경계(499/500), 10px 드래그 제외, 좌우 교환·유지 | 자동 통과 | `k_viewer::tests::t17_click_zone_boundaries_drag_threshold_and_swap_persistence` | 실제 GUI 클릭/드래그 수동 확인 권장 |
 | T18 | 집중 모드(`F10`) 저장·전체 화면(`F11`) 비저장 | 자동 통과 | `k_viewer::tests::t18_focus_chrome_persists_while_fullscreen_is_transient` | 12px 진입/600ms 숨김 오버레이 GUI 수동 확인 권장 |
@@ -35,11 +35,11 @@
 
 ## 배포 패키지 및 깨끗한 실행 검증
 
-- 패키지: `dist/k-viewer-0.1.2-windows-x64.zip` (`7.84 MiB`, `8,217,782 bytes`)
-- SHA256: `9cc4a2338363ca8d77888d47e277e97f410d27542dd42886c2728c084c5e6d33`
-- `k-viewer.exe`: `20.01 MiB` (`20,982,784 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
-- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.2`, `--instance kv-v012-clean-smoke`):
-  - `k-viewer.exe --version` → `k-viewer 0.1.2`
-  - `k-viewer.exe --instance kv-v012-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 346.46` (`wall_ms: 898.38`)
+- 패키지: `dist/k-viewer-0.1.3-windows-x64.zip` (`7.85 MiB`, `8,228,754 bytes`)
+- SHA256: `6e1f4e42f9ec9527cd01902078319fc68cf5b704705e8444e8c94abcc0a6c5b6`
+- `k-viewer.exe`: `20.09 MiB` (`21,061,632 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
+- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.3`, `--instance kv-v013-clean-smoke`):
+  - `k-viewer.exe --version` → `k-viewer 0.1.3`
+  - `k-viewer.exe --instance kv-v013-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 334.48` (`wall_ms: 413.9`)
   - 포터블 `data\settings.json` 및 `data\history.sqlite3` 자동 생성 확인
 - PE 의존성(`dumpbin /dependents`, `v0.1.1` 기준선·외부 크레이트 변동 없음): 표준 Windows 11 시스템 DLL 및 `VCRUNTIME140.dll`만 참조 (비표준 외부 DLL 없음)

@@ -6,6 +6,12 @@
 - 디스플레이: `3840×2160`, `120Hz`, 배율 `150%` (`scale_factor = 1.50`)
 - 빌드: `release` (`rustc 1.101.0-x86_64-pc-windows-msvc`, `gpui = "=0.3.0"`, `d3d11` + `DirectWrite`)
 
+## v0.1.3 패키징 및 스모크 기록 (2026-12-26)
+- 실행 파일 크기: `20.09 MiB` (`21,061,632 bytes`, `target\release\k-viewer.exe`)
+- 배포 ZIP 패키지: `dist/k-viewer-0.1.3-windows-x64.zip` (`7.85 MiB`, `8,228,754 bytes`)
+- 패키지 SHA256: `6e1f4e42f9ec9527cd01902078319fc68cf5b704705e8444e8c94abcc0a6c5b6`
+- 깨끗한 포터블 스모크(`--instance kv-v013-clean-smoke --m2-verify`, `한글 소설.txt`): `startup_to_first_body_ms: 334.48 ms` (`wall_ms: 413.9 ms`, `exit=0`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인)
+
 ## v0.1.2 패키징 및 스모크 기록 (2026-12-26)
 - 실행 파일 크기: `20.01 MiB` (`20,982,784 bytes`, `target\release\k-viewer.exe`)
 - 배포 ZIP 패키지: `dist/k-viewer-0.1.2-windows-x64.zip` (`7.84 MiB`, `8,217,782 bytes`)

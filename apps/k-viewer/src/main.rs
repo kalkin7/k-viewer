@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! k-viewer v0.1.2: Single-instance tabbed Korean novel reader supporting TXT, DRM-free EPUB 2/3,
+//! k-viewer v0.1.3: Single-instance tabbed Korean novel reader supporting TXT, DRM-free EPUB 2/3,
 //! and ZIP-packaged TXT novels with D3D11/DirectWrite rendering, Overlay panels, JSON settings,
 //! SQLite history, drag-copy, footnotes, illustrations, Hangul IME-safe search, bookmarks,
 //! TXT cleanup, and chapter detection.

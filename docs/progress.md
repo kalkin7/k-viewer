@@ -1,5 +1,28 @@
 # k-viewer 진행 기록
 
+## v0.1.3 마이너 업데이트 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **시작 동작 설정(`StartScreen` / `RestoreLast`) 및 `v0.1.2` 비차단 `LOW` 리뷰 5건 반영 (`109a210`)**:
+  - `crates/reader-core`: `StartupBehavior` enum 및 `Settings.startup`(기본값 `start_screen`, `#[serde(default)]` 하위 호환, `SettingsSlot`·`LayoutKey` 비포함) 추가.
+  - `crates/store`: `load_settings_detailed` 부분 손상 복구 시 유효한 `startup` 값 보존.
+  - `docs/settings.schema.json`, `docs/settings.default.json`: `startup` 스키마·기본값 반영.
+  - `apps/k-viewer`: 탭 열기·전환·닫기 시 `state.json` 세션 탭 즉시 저장(`save_session_tabs_now`), 파일 인자 없는 실행에서 `restore_last` 선택 시 기존 탭·활성 탭 자동 복원(사라지거나 열 수 없는 파일 건너뛰기 및 배너 안내·정리, ZIP 멤버 가상 경로 지원), `조작·문서` 탭 `시작 동작` 버튼(`시작 화면 표시` / `마지막 파일 다시 열기`) 추가.
+  - `v0.1.2` 비차단 `LOW` 5건 반영: 단축키 충돌 검사 시 대상 키·명령 매칭, `append` 시 `KeyCombo` 정규화 별칭 중복 제거, 미사용 `logo.svg`·`settings-ga.svg` 디스크 삭제, 순수 단축키 헬퍼(`apply_shortcut_assignment`/`remove_shortcut_at`/`reset_all_shortcuts`) 직접 단위 테스트, `small_btn` `.whitespace_nowrap()` 적용.
+- **버전 동기화 (`v0.1.3`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.3`, 외부 의존성 변경 0건), `THIRD_PARTY_NOTICES.md`, `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md`, `apps/k-viewer/src/main.rs` 모듈 주석 갱신.
+
+### 검증 결과 (`v0.1.3`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **71개**: `reader-core` 20, `formats` 16, `layout` 12, `store` 7, `k-viewer` 16)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`20.09 MiB`** / `21,061,632 bytes`)
+- `k-viewer.exe --version` → `k-viewer 0.1.3`
+- 배포 패키지: `dist/k-viewer-0.1.3-windows-x64.zip` (`7.85 MiB` / `8,228,754 bytes`, SHA256 `6e1f4e42f9ec9527cd01902078319fc68cf5b704705e8444e8c94abcc0a6c5b6`)
+- 깨끗한 임시 폴더 포터블 스모크(`--instance kv-v013-clean-smoke --m2-verify`, `portable.flag`) → `exit=0`, `startup_to_first_body_ms: 334.48`, `wall_ms: 413.9`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인
+
+---
+
 ## v0.1.2 마이너 업데이트 (완료 · 2026-12-26)
 
 ### 완료한 항목
