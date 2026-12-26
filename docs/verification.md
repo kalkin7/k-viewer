@@ -38,8 +38,8 @@
 - 패키지: `dist/k-viewer-0.1.1-windows-x64.zip` (`7.81 MiB`, `8,192,297 bytes`)
 - SHA256: `cc6bb4744583106bd4a46a441eb5ccf57fdc2c6eafe4d65506b3c13a5d4690c1`
 - `k-viewer.exe`: `19.87 MiB` (`20,833,280 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
-- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증:
-  - `k-viewer.exe --version` → `k-viewer 0.1.0`
-  - `k-viewer.exe --m2-verify .\samples\한글 소설.txt` → `exit=0`, `340.58 ms`
-  - 포터블 `data\settings.json`(`2,403 bytes`) 및 `data\history.sqlite3` 자동 생성 확인
+- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.1`):
+  - `k-viewer.exe --version` → `k-viewer 0.1.1`
+  - `k-viewer.exe --m2-verify .\samples\한글 소설.txt` → `exit=0`, `381.63 ms`
+  - 포터블 `data\settings.json` 및 `data\history.sqlite3` 자동 생성 확인
 - PE 의존성(`dumpbin /dependents`): 표준 Windows 11 시스템 DLL 및 `VCRUNTIME140.dll`만 참조 (비표준 외부 DLL 없음)
