@@ -1,5 +1,29 @@
 # k-viewer 진행 기록
 
+## v0.1.6 마이너 업데이트 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **검색·이동 입력창 `WM_CHAR` 영문/숫자/공백 입력 버그 수정 (`77dc66b`)**:
+  - `apps/k-viewer/src/search_input.rs`: `should_consume_keydown_in_input(is_composing, ctrl, alt, key)` 헬퍼를 추가하고 무조건적 `cx.stop_propagation()`을 제거하여, 인쇄 가능 키(영문·숫자·기호·Space)·AltGr(`ctrl && alt`)·IME 조합 키가 `TranslateMessage()` → `WM_CHAR` → `replace_text_in_range` 경로로 정상 전달되도록 수정.
+  - `apps/k-viewer/src/main.rs`: `goto_input`에 `.with_id("goto-input-box")` 부여.
+- **우상단 플로팅 검색 바 하이브리드 UI, 무음 복사, 자동 닫힘 토스트 (`ecf692a`)**:
+  - `apps/k-viewer/src/search_input.rs`: `SubmitCallback`에 `shift: bool` 매개변수 추가(`Shift+Enter` 역순환) 및 `select_all()` 메서드 추가.
+  - `apps/k-viewer/src/panels.rs`: `render_floating_search_bar()`(우상단 `.occlude()` 적용, `search_input` 단일 마운트, `n/m` 카운터, `▲`/`▼`/`목록`/`×`, 빈 입력 시 최근 검색어 칩 최대 5개) 추가 및 좌측 `검색` 패널 중복 입력창 제거(결과 항목 클릭 시 목록 자동 닫힘).
+  - `apps/k-viewer/src/main.rs`: `copy_selection()` 복사 알림 완전 제거, 일시 안내 메시지는 2.5초 자동 닫힘 하단 토스트(`#transient-toast`, `.occlude()`)로 분리하고 경고·오류·인코딩·DB·충돌·책갈피 삭제 되돌리기는 상단 고정 배너로 유지. `Enter`/`Shift+Enter` 검색 결과 순환(`should_cycle_on_search_submit`), `Esc` 닫기 순서 정리 및 단위 테스트 추가.
+- **버전 동기화 (`v0.1.6`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.6`, 외부 의존성 변경 0건), `THIRD_PARTY_NOTICES.md`(344개 크레이트, 카피레프트 0건), `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md`, `apps/k-viewer/src/main.rs` 모듈 주석 갱신.
+
+### 검증 결과 (`v0.1.6`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **81개**: `reader-core` 21, `formats` 20, `layout` 12, `store` 8, `k-viewer` 20)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`20.80 MiB`** / `21,811,712 bytes`)
+- `k-viewer.exe --version` → `k-viewer 0.1.6`
+- 배포 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB` / `8,485,174 bytes`, SHA256 `1b921c5412429ecc19d2dca6e5cafb3363b9cca5f6230d7e741d41c12770d5a4`)
+- 깨끗한 임시 폴더 포터블 스모크(`--instance kv-v016-clean-smoke --m2-verify`, `portable.flag`) → `exit=0`, `startup_to_first_body_ms: 291.96`, `wall_ms: 369.66`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인
+
+---
+
 ## v0.1.5 패치 (완료 · 2026-12-26)
 
 ### 완료한 항목

@@ -1,9 +1,9 @@
-# k-viewer v0.1.5 검증표 (`T01`–`T23`)
+# k-viewer v0.1.6 검증표 (`T01`–`T23`)
 
 최종 갱신: 2026-12-26 · 환경: Windows 11 Pro (`10.0.26300`), RTX 5060 Ti, `3840×2160 / 150% / 120Hz`, `rustc 1.101.0`, `gpui = "=0.3.0"`.
 
 상태 구분:
-- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 79개, `v0.1.5`)
+- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 81개, `v0.1.6`)
 - **릴리스 실측 통과**: `target\release\k-viewer.exe` 또는 ZIP 추출 포터블 실행으로 통과
 - **수동·환경별 미검증**: 현재 자동화 환경에서 사람 육안 또는 별도 하드웨어가 필요해 미실행으로 분리 기록
 
@@ -16,7 +16,7 @@
 | T05 | EPUB 2 NCX·EPUB 3 nav, 역순 spine, 한글 경로, 삽화, 각주 왕복, `<ruby>` 루비 주석 | 자동 통과 | `formats::epub::tests::t05_epub2_*`, `t05_epub3_*`, `t05_epub_ruby_renders_clean_parenthesized_annotations`, `layout::tests::t05_rich_layout_*` | `v0.1.4`: `<rp>` 생략 및 `<rt>` 위첨자 괄호 병기 추가 |
 | T06 | 누락 그림·깨진 ZIP·암호화·경로 이탈·크기 폭탄·외부 URL 차단 (`.zip`/`.7z`) | 자동 통과 | `formats::epub::tests::t06_*`, `formats::zip_txt::tests::t06_zip_txt_enforces_traversal_and_size_limits`, `formats::sevenz_txt::tests::t06_7z_txt_enforces_traversal_and_size_limits`, `zip_safe::tests::zip64_eocd_offset_overflow_rejected_safely` | `v0.1.4`: 순수 Rust `.7z` 경로 이탈·항목 수·단일·전체 한도 및 암호화/중첩 차단 추가 |
 | T07 | 검색 중 책 전환 취소·격리 및 실패 열기 복구 | 자동 통과 | `k_viewer::tests::t07_stale_search_guard_and_cancellation` | 실제 창 크기 20회 연속 리사이즈 체감은 수동 확인 권장 |
-| T08 | 한글 IME 조합 보호·청크 경계 중복 제거·검색 취소 복귀 | 자동 통과 / 실IME 수동 미검증 | `reader_core::search::tests::t08_*`, `k_viewer::search_input::tests::t08_ime_composition_state_guards_enter_and_reader_keys` | 비-IME 인쇄 키 이중 입력 버그 수정 완료(`b403dca`). Microsoft 한글 IME 실조합(Space/방향키/Enter/Esc) 수동 확인 필요 |
+| T08 | 한글 IME 조합 보호·WM_CHAR 영문/공백 입력·플로팅 검색 바·검색 취소 복귀 | 자동 통과 / 실IME 수동 미검증 | `reader_core::search::tests::t08_*`, `k_viewer::search_input::tests::t08_ime_composition_state_guards_enter_and_reader_keys`, `k_viewer::search_input::tests::windows_wm_char_keys_are_not_consumed_in_keydown`, `k_viewer::tests::floating_search_cycle_on_enter` | `v0.1.6`: `on_key_down` `WM_CHAR` 통과 수정(`77dc66b`), 우상단 플로팅 검색 바+`[목록]` 하이브리드 및 `Enter`/`Shift+Enter` 순환(`ecf692a`). Microsoft 한글 IME 실조합(Space/방향키/Enter/Esc) 수동 확인 필요 |
 | T09 | 파일 이동 추적·동일 경로 타 파일 격리·손상 설정 보존 | 자동 통과 | `store::history::tests::t09_moved_file_keeps_progress_and_replaced_file_is_isolated`, `store::settings::tests::t15_preserves_unknown_fields_and_does_not_overwrite_corrupt_file`, `k_viewer::tests::review_close_tab_left_of_active_and_pending_hash_commit` | `settings_parse_error` 덮어쓰기 보호·Windows `MoveFileExW` 원자적 교체·대용량 백그라운드 BLAKE3 반영(`b403dca`) |
 | T10 | 원본 파일 해시 불변(읽기 전용) | 자동 통과 | `formats::tests::t10_load_txt_is_strictly_read_only_and_builds_sparse_index`, `k_viewer::tests::t10_read_only_invariant_across_encoding_cleanup_search_and_bookmark` | — |
 | T11 | 한글·공백 경로 정규화 및 동일 책 인식 | 자동 통과 / 탐색기 드롭 수동 미검증 | `k_viewer::tests::t11_korean_space_path_normalization_and_same_book_identity`, `k-viewer.exe --m2-verify "한글 소설.txt"` | 파일 대화상자·탐색기 드래그 앤 드롭 실조작은 수동 확인 필요 |
@@ -35,11 +35,11 @@
 
 ## 배포 패키지 및 깨끗한 실행 검증
 
-- 패키지: `dist/k-viewer-0.1.5-windows-x64.zip` (`8.08 MiB`, `8,474,674 bytes`)
-- SHA256: `d9b8fd2dc0bdaabbd63faa63730e836798ddb2f8e7f3bdeb2d7d629bb1357315`
-- `k-viewer.exe`: `20.76 MiB` (`21,768,192 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
-- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.5`, `--instance kv-v015-clean-smoke`):
-  - `k-viewer.exe --version` → `k-viewer 0.1.5`
-  - `k-viewer.exe --instance kv-v015-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 325.14` (`wall_ms: 402.67`)
+- 패키지: `dist/k-viewer-0.1.6-windows-x64.zip` (`8.09 MiB`, `8,485,174 bytes`)
+- SHA256: `1b921c5412429ecc19d2dca6e5cafb3363b9cca5f6230d7e741d41c12770d5a4`
+- `k-viewer.exe`: `20.80 MiB` (`21,811,712 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
+- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.6`, `--instance kv-v016-clean-smoke`):
+  - `k-viewer.exe --version` → `k-viewer 0.1.6`
+  - `k-viewer.exe --instance kv-v016-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 291.96` (`wall_ms: 369.66`)
   - 포터블 `data\settings.json` 및 `data\history.sqlite3` 자동 생성 확인
 - 외부 라이선스(`THIRD_PARTY_NOTICES.md`): Windows x64 빌드 그래프 **344개 크레이트, 카피레프트 0건** (`sevenz-rust2` Apache-2.0 포함)
