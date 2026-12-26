@@ -1,5 +1,29 @@
 # k-viewer 진행 기록
 
+## v0.1.5 패치 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **`v0.1.4` 독립 리뷰 메모 6건(`MEDIUM` 1건 + `LOW` 5건) 전면 수정**:
+  - `open_zip_txt_entry -> bool` 반환값 추가로 압축 내부 인접 파일 이동 실패 시 `status_banner` 오표시/거짓 `true` 반환 차단 (`MEDIUM`).
+  - 폴더 인접 파일 이동 전 이전 `error_banner` 초기화로 이미 열린 탭 전환 시 거짓 `false` 반환 방지 (`LOW`).
+  - `Ctrl+G` 잘못된 입력 시 모달 내부 인라인 경고(`goto_error`) 표시 (`LOW`).
+  - `inspect_archive_txt_file_with_kind` 추가 및 `open_zip_member_by_ref`·압축 내부 이동에서 명시적 `ArchiveKind` 사용 (`LOW`).
+  - `search_history` `INSERT OR REPLACE` 전환으로 같은 초 내 재검색 MRU 순서 엄격 보장 및 단위 테스트 강화 (`LOW`).
+  - `validate_7z_archive_limits`에서 `EncoderMethod::ID_AES256_SHA256` 사전 검사로 헤더 비암호화+스트림 암호화 `.7z`를 목록 단계에서 즉시 차단 (`LOW`).
+- **버전 동기화 (`v0.1.5`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.5`, 외부 의존성 변경 0건), `THIRD_PARTY_NOTICES.md`(344개 크레이트, 카피레프트 0건), `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md`, `apps/k-viewer/src/main.rs` 모듈 주석 갱신.
+
+### 검증 결과 (`v0.1.5`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **79개**: `reader-core` 21, `formats` 20, `layout` 12, `store` 8, `k-viewer` 18)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`20.76 MiB`** / `21,768,192 bytes`)
+- `k-viewer.exe --version` → `k-viewer 0.1.5`
+- 배포 패키지: `dist/k-viewer-0.1.5-windows-x64.zip` (`8.08 MiB` / `8,474,674 bytes`, SHA256 `d9b8fd2dc0bdaabbd63faa63730e836798ddb2f8e7f3bdeb2d7d629bb1357315`)
+- 깨끗한 임시 폴더 포터블 스모크(`--instance kv-v015-clean-smoke --m2-verify`, `portable.flag`) → `exit=0`, `startup_to_first_body_ms: 325.14`, `wall_ms: 402.67`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인
+
+---
+
 ## v0.1.4 마이너 업데이트 (완료 · 2026-12-26)
 
 ### 완료한 항목

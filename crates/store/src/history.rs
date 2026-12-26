@@ -400,9 +400,7 @@ impl HistoryStore {
         }
         let now = current_unix_secs();
         self.conn.execute(
-            "INSERT INTO search_history(query, last_used)
-             VALUES (?1, ?2)
-             ON CONFLICT(query) DO UPDATE SET last_used = excluded.last_used",
+            "INSERT OR REPLACE INTO search_history(query, last_used) VALUES (?1, ?2)",
             params![trimmed, now],
         )?;
         self.conn.execute(
@@ -695,9 +693,7 @@ mod tests {
         store.record_search_query("무림").expect("q2");
         store.record_search_query("묵향").expect("q1 refresh");
         let list = store.list_search_history(10).expect("list");
-        assert_eq!(list.len(), 2);
-        assert!(list.contains(&"묵향".to_string()));
-        assert!(list.contains(&"무림".to_string()));
+        assert_eq!(list, vec!["묵향", "무림"]);
 
         store.remove_search_query("무림").expect("remove");
         assert_eq!(

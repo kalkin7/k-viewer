@@ -34,6 +34,16 @@ pub fn inspect_archive_txt_file(path: &Path) -> Result<ZipTxtCatalog, ZipTxtErro
     }
 }
 
+pub fn inspect_archive_txt_file_with_kind(
+    kind: reader_core::ArchiveKind,
+    path: &Path,
+) -> Result<ZipTxtCatalog, ZipTxtError> {
+    match kind {
+        reader_core::ArchiveKind::Zip => inspect_zip_txt_file(path),
+        reader_core::ArchiveKind::SevenZ => inspect_7z_txt_file(path),
+    }
+}
+
 pub fn load_archive_txt_entry_from_file(
     kind: reader_core::ArchiveKind,
     archive_path: &Path,

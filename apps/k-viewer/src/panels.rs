@@ -2464,7 +2464,7 @@ pub fn render_goto_overlay(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> im
         input.set_colors(bg, ink, muted, accent, line);
     });
 
-    let card = div()
+    let mut card = div()
         .id("goto-card")
         .w(px(380.0))
         .p_4()
@@ -2507,7 +2507,23 @@ pub fn render_goto_overlay(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> im
                         .child(render_icon(IconName::Close, 14.0, ink)),
                 ),
         )
-        .child(app.goto_input.clone())
+        .child(app.goto_input.clone());
+
+    if let Some(err) = &app.goto_error {
+        card = card.child(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(bg)
+                .border_1()
+                .border_color(hex_to_hsla("#D97706"))
+                .text_xs()
+                .text_color(hex_to_hsla("#D97706"))
+                .child(err.clone()),
+        );
+    }
+
+    let card = card
         .child(
             div()
                 .text_xs()

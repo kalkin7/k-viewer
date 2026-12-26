@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! k-viewer v0.1.4: Single-instance tabbed Korean novel reader supporting TXT, DRM-free EPUB 2/3,
+//! k-viewer v0.1.5: Single-instance tabbed Korean novel reader supporting TXT, DRM-free EPUB 2/3,
 //! and ZIP-packaged TXT novels with D3D11/DirectWrite rendering, Overlay panels, JSON settings,
 //! SQLite history, drag-copy, footnotes, illustrations, Hangul IME-safe search, bookmarks,
 //! TXT cleanup, and chapter detection.
@@ -16,7 +16,7 @@ use assets::{IconName, SimpleTooltip, render_app_icon, render_icon};
 use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
 use formats::{
     EpubBook, TextEncoding, ZipTxtCatalog, ZipTxtEntry, inspect_archive_txt_file,
-    load_archive_txt_entry_from_file, load_epub, load_txt,
+    inspect_archive_txt_file_with_kind, load_archive_txt_entry_from_file, load_epub, load_txt,
 };
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -550,6 +550,7 @@ pub struct KViewerApp {
     pub search_input: Entity<SearchInput>,
     pub search_history_items: Vec<String>,
     pub goto_open: bool,
+    pub goto_error: Option<String>,
     pub goto_input: Entity<SearchInput>,
     pub search_query: String,
     pub search_in_progress: bool,
@@ -707,6 +708,7 @@ impl KViewerApp {
             search_input,
             search_history_items: Vec::new(),
             goto_open: false,
+            goto_error: None,
             goto_input,
             search_query: String::new(),
             search_in_progress: false,
@@ -1066,14 +1068,14 @@ impl KViewerApp {
 
     fn open_zip_member_by_ref(
         &mut self,
-        _kind: ArchiveKind,
+        kind: ArchiveKind,
         zip_path: &Path,
         entry_index: usize,
         internal_path: &str,
         override_enc: Option<TextEncoding>,
     ) {
         let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
-        let catalog = match inspect_archive_txt_file(&canonical) {
+        let catalog = match inspect_archive_txt_file_with_kind(kind, &canonical) {
             Ok(c) => c,
             Err(err) => {
                 self.last_failed_path = Some(zip_path.to_path_buf());
@@ -1109,7 +1111,7 @@ impl KViewerApp {
         zip_name: &str,
         entry: &ZipTxtEntry,
         override_enc: Option<TextEncoding>,
-    ) {
+    ) -> bool {
         let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
         let member_key =
             format_archive_member_path(kind, &canonical, entry.entry_index, &entry.internal_path);
@@ -1125,7 +1127,7 @@ impl KViewerApp {
             self.zip_picker = None;
             self.error_banner = None;
             self.save_session_tabs_now();
-            return;
+            return true;
         }
 
         let doc = match load_archive_txt_entry_from_file(kind, &canonical, entry, override_enc) {
@@ -1133,7 +1135,7 @@ impl KViewerApp {
             Err(err) => {
                 self.last_failed_path = Some(canonical);
                 self.error_banner = Some(format!("'{}' 열기 실패: {err}", entry.display_name));
-                return;
+                return false;
             }
         };
 
@@ -1249,6 +1251,7 @@ impl KViewerApp {
         }
         self.refresh_bookmarks();
         self.save_session_tabs_now();
+        true
     }
 
     pub fn open_zip_picker_for_active_tab(&mut self) {
@@ -1762,6 +1765,7 @@ impl KViewerApp {
             return;
         }
         self.goto_open = true;
+        self.goto_error = None;
         let gi = self.goto_input.clone();
         gi.update(cx, |input, cx| {
             input.clear(window);
@@ -1772,14 +1776,17 @@ impl KViewerApp {
 
     pub fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goto_open = false;
+        self.goto_error = None;
         self.focus_handle.focus(window, cx);
     }
 
     pub fn submit_goto(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = parse_goto_input(&raw) else {
-            self.status_banner = Some("이동 위치를 인식할 수 없습니다 (예: 1200, 45%).".into());
+            self.goto_error =
+                Some("이동 위치를 인식할 수 없습니다 (예: 1200, 1200줄, 45%).".into());
             return;
         };
+        self.goto_error = None;
         let raw_preview = self.txt_raw_preview;
         match target {
             GotoTarget::Percent(pct) => {
@@ -2161,7 +2168,7 @@ impl KViewerApp {
 
         // 1. Inside a multi-TXT archive: step to adjacent entry first.
         if let Some(zs) = zsrc
-            && let Ok(catalog) = inspect_archive_txt_file(&zs.zip_path)
+            && let Ok(catalog) = inspect_archive_txt_file_with_kind(zs.kind, &zs.zip_path)
             && let Some(pos) = catalog
                 .entries
                 .iter()
@@ -2171,13 +2178,15 @@ impl KViewerApp {
             let next_entry = catalog.entries[next_i].clone();
             let prev_idx = self.active_tab;
             let tabs_before = self.tabs.len();
-            self.open_zip_txt_entry(
+            if !self.open_zip_txt_entry(
                 catalog.kind,
                 &zs.zip_path,
                 &catalog.zip_name,
                 &next_entry,
                 None,
-            );
+            ) {
+                return false;
+            }
             if self.tabs.len() > tabs_before && prev_idx < self.tabs.len() {
                 self.tabs.remove(prev_idx);
                 if self.active_tab > prev_idx {
@@ -2223,6 +2232,7 @@ impl KViewerApp {
         let target_name = target.name.clone();
         let prev_idx = self.active_tab;
         let tabs_before = self.tabs.len();
+        self.error_banner = None;
 
         let is_archive = target_path
             .extension()
@@ -2236,14 +2246,17 @@ impl KViewerApp {
                     } else {
                         catalog.entries.last().cloned()
                     };
-                    if let Some(entry) = chosen {
-                        self.open_zip_txt_entry(
-                            catalog.kind,
-                            &target_path,
-                            &catalog.zip_name,
-                            &entry,
-                            None,
-                        );
+                    let Some(entry) = chosen else {
+                        return false;
+                    };
+                    if !self.open_zip_txt_entry(
+                        catalog.kind,
+                        &target_path,
+                        &catalog.zip_name,
+                        &entry,
+                        None,
+                    ) {
+                        return false;
                     }
                 }
                 Err(err) => {
@@ -2254,11 +2267,11 @@ impl KViewerApp {
             }
         } else {
             self.open_or_focus_tab(&target_path, None);
+            if self.error_banner.is_some() {
+                return false;
+            }
         }
 
-        if self.tabs.len() == tabs_before && self.error_banner.is_some() {
-            return false;
-        }
         if self.tabs.len() > tabs_before && prev_idx < self.tabs.len() {
             self.tabs.remove(prev_idx);
             if self.active_tab > prev_idx {

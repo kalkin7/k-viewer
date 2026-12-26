@@ -8,7 +8,9 @@ use crate::zip_txt::{
 };
 use crate::{TextEncoding, TxtDocument, decode_txt_bytes};
 use reader_core::{ArchiveKind, natural_cmp};
-use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Error as SevenZError, Password};
+use sevenz_rust2::{
+    Archive, ArchiveReader, BlockDecoder, EncoderMethod, Error as SevenZError, Password,
+};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -45,6 +47,15 @@ fn map_7z_error(err: SevenZError) -> ZipTxtError {
 }
 
 fn validate_7z_archive_limits(archive: &Archive, limits: ZipLimits) -> Result<(), ZipTxtError> {
+    for block in &archive.blocks {
+        if block
+            .coders
+            .iter()
+            .any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+        {
+            return Err(ZipTxtError::EncryptedArchive);
+        }
+    }
     if archive.files.len() > limits.max_entries {
         return Err(ZipTxtError::Zip(ZipError::TooManyEntries {
             count: archive.files.len(),

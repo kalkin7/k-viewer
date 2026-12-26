@@ -1,9 +1,9 @@
-# k-viewer v0.1.4 검증표 (`T01`–`T23`)
+# k-viewer v0.1.5 검증표 (`T01`–`T23`)
 
 최종 갱신: 2026-12-26 · 환경: Windows 11 Pro (`10.0.26300`), RTX 5060 Ti, `3840×2160 / 150% / 120Hz`, `rustc 1.101.0`, `gpui = "=0.3.0"`.
 
 상태 구분:
-- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 79개, `v0.1.4`)
+- **자동 통과**: `cargo test --workspace --locked` 단위/통합 테스트로 통과 (총 79개, `v0.1.5`)
 - **릴리스 실측 통과**: `target\release\k-viewer.exe` 또는 ZIP 추출 포터블 실행으로 통과
 - **수동·환경별 미검증**: 현재 자동화 환경에서 사람 육안 또는 별도 하드웨어가 필요해 미실행으로 분리 기록
 
@@ -35,11 +35,11 @@
 
 ## 배포 패키지 및 깨끗한 실행 검증
 
-- 패키지: `dist/k-viewer-0.1.4-windows-x64.zip` (`8.08 MiB`, `8,474,846 bytes`)
-- SHA256: `a4731fe6272f3196d938fdf1416dd44989ec610d47cc65acc6bcb26b118cf074`
-- `k-viewer.exe`: `20.75 MiB` (`21,760,512 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
-- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.4`, `--instance kv-v014-clean-smoke`):
-  - `k-viewer.exe --version` → `k-viewer 0.1.4`
-  - `k-viewer.exe --instance kv-v014-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 263.55` (`wall_ms: 337.53`)
+- 패키지: `dist/k-viewer-0.1.5-windows-x64.zip` (`8.08 MiB`, `8,474,674 bytes`)
+- SHA256: `d9b8fd2dc0bdaabbd63faa63730e836798ddb2f8e7f3bdeb2d7d629bb1357315`
+- `k-viewer.exe`: `20.76 MiB` (`21,768,192 bytes`, PE Subsystem = `2` `Windows GUI`, `.rsrc` 커스텀 아이콘 ID `1` 포함)
+- 깨끗한 임시 폴더 압축 해제 + `portable.flag` 검증 (`v0.1.5`, `--instance kv-v015-clean-smoke`):
+  - `k-viewer.exe --version` → `k-viewer 0.1.5`
+  - `k-viewer.exe --instance kv-v015-clean-smoke --m2-verify .\samples\한글 소설.txt` → `exit=0`, `startup_to_first_body_ms: 325.14` (`wall_ms: 402.67`)
   - 포터블 `data\settings.json` 및 `data\history.sqlite3` 자동 생성 확인
 - 외부 라이선스(`THIRD_PARTY_NOTICES.md`): Windows x64 빌드 그래프 **344개 크레이트, 카피레프트 0건** (`sevenz-rust2` Apache-2.0 포함)
