@@ -2,13 +2,12 @@
 
 use gpui::{
     AssetSource, Context, Hsla, IntoElement, ParentElement, Render, Result, SharedString, Styled,
-    Window, div, px, svg,
+    Window, div, img, px, svg,
 };
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
-    Logo,
     FileOpen,
     Folder,
     Recent,
@@ -32,7 +31,6 @@ pub enum IconName {
 impl IconName {
     pub const fn path(self) -> &'static str {
         match self {
-            IconName::Logo => "icons/logo.svg",
             IconName::FileOpen => "icons/file-open.svg",
             IconName::Folder => "icons/folder.svg",
             IconName::Recent => "icons/recent.svg",
@@ -60,6 +58,7 @@ pub struct EmbeddedAssets;
 impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
+            "icons/k-viewer.png" => Some(include_bytes!("../assets/icons/k-viewer.png")),
             "icons/logo.svg" => Some(include_bytes!("../assets/icons/logo.svg")),
             "icons/file-open.svg" => Some(include_bytes!("../assets/icons/file-open.svg")),
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
@@ -87,6 +86,7 @@ impl AssetSource for EmbeddedAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         if path.is_empty() || path == "icons" || path == "icons/" {
             Ok(vec![
+                "icons/k-viewer.png".into(),
                 "icons/logo.svg".into(),
                 "icons/file-open.svg".into(),
                 "icons/folder.svg".into(),
@@ -115,6 +115,12 @@ impl AssetSource for EmbeddedAssets {
 
 pub fn render_icon(icon: IconName, size_px: f32, color: Hsla) -> impl IntoElement {
     svg().path(icon.path()).size(px(size_px)).text_color(color)
+}
+
+pub fn render_app_icon(size_px: f32) -> impl IntoElement {
+    img(SharedString::from("icons/k-viewer.png"))
+        .size(px(size_px))
+        .rounded_sm()
 }
 
 pub struct SimpleTooltip {

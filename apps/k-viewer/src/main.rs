@@ -12,7 +12,7 @@ mod ipc;
 mod panels;
 mod search_input;
 
-use assets::{IconName, SimpleTooltip, render_icon};
+use assets::{IconName, SimpleTooltip, render_app_icon, render_icon};
 use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
 use formats::{
     EpubBook, TextEncoding, ZipTxtCatalog, ZipTxtEntry, inspect_zip_txt_file, load_epub, load_txt,
@@ -3280,7 +3280,7 @@ impl Render for KViewerApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(render_icon(IconName::Logo, 22.0, accent))
+                            .child(render_app_icon(22.0))
                             .child(
                                 div()
                                     .text_sm()
