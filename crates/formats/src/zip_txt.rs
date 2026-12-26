@@ -3,7 +3,7 @@
 
 use crate::zip_safe::{SafeZipArchive, ZipError, ZipLimits};
 use crate::{FormatError, TextEncoding, TxtDocument, decode_txt_bytes};
-use reader_core::natural_cmp;
+use reader_core::{ArchiveKind, natural_cmp};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -15,11 +15,15 @@ pub enum ZipTxtError {
     Zip(#[from] ZipError),
     #[error("{0}")]
     Format(#[from] FormatError),
-    #[error("중첩된 압축 파일(.zip 안의 .zip)은 열 수 없습니다.")]
+    #[error("7z 오류: {0}")]
+    SevenZ(String),
+    #[error("암호화된 압축 파일은 열 수 없습니다.")]
+    EncryptedArchive,
+    #[error("중첩된 압축 파일(.zip/.7z/.rar)은 열 수 없습니다.")]
     NestedArchiveNotSupported,
-    #[error("ZIP 안에 읽을 수 있는 TXT 파일이 없습니다.")]
+    #[error("압축 파일 안에 읽을 수 있는 TXT 파일이 없습니다.")]
     NoTxtEntries,
-    #[error("지원하지 않는 ZIP 내부 항목입니다: {0}")]
+    #[error("지원하지 않는 압축 내부 항목입니다: {0}")]
     UnsupportedEntry(String),
 }
 
@@ -35,6 +39,7 @@ pub struct ZipTxtEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipTxtCatalog {
+    pub kind: ArchiveKind,
     pub zip_path: Option<PathBuf>,
     pub zip_name: String,
     pub entries: Vec<ZipTxtEntry>,
@@ -55,12 +60,18 @@ impl ZipTxtCatalog {
     }
 }
 
-fn has_ext_ignore_case(path: &str, ext: &str) -> bool {
+pub(crate) fn is_nested_archive_path(path: &str) -> bool {
+    has_ext_ignore_case(path, "zip")
+        || has_ext_ignore_case(path, "7z")
+        || has_ext_ignore_case(path, "rar")
+}
+
+pub(crate) fn has_ext_ignore_case(path: &str, ext: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
 }
 
-fn file_basename(path: &str) -> String {
+pub(crate) fn file_basename(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
@@ -78,7 +89,7 @@ pub fn inspect_zip_txt_reader<R: Read + Seek>(
         if info.normalized_path.starts_with("__MACOSX/") {
             continue;
         }
-        if has_ext_ignore_case(&info.normalized_path, "zip") {
+        if is_nested_archive_path(&info.normalized_path) {
             has_nested_zip = true;
             continue;
         }
@@ -109,6 +120,7 @@ pub fn inspect_zip_txt_reader<R: Read + Seek>(
     }
 
     Ok(ZipTxtCatalog {
+        kind: ArchiveKind::Zip,
         zip_path,
         zip_name,
         entries,
@@ -139,8 +151,8 @@ pub fn inspect_zip_txt_bytes(
     inspect_zip_txt_reader(cursor, None, zip_name.to_string(), limits)
 }
 
-fn validate_txt_entry_kind(entry: &ZipTxtEntry) -> Result<(), ZipTxtError> {
-    if has_ext_ignore_case(&entry.internal_path, "zip") {
+pub(crate) fn validate_txt_entry_kind(entry: &ZipTxtEntry) -> Result<(), ZipTxtError> {
+    if is_nested_archive_path(&entry.internal_path) {
         return Err(ZipTxtError::NestedArchiveNotSupported);
     }
     if !has_ext_ignore_case(&entry.internal_path, "txt") {

@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentFile {
@@ -108,7 +108,7 @@ impl HistoryStore {
         let version: i32 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < SCHEMA_VERSION {
+        if version < 1 {
             self.conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS books (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,6 +149,15 @@ impl HistoryStore {
                     anchor_json TEXT NOT NULL
                 );
                 PRAGMA user_version = 1;",
+            )?;
+        }
+        if version < SCHEMA_VERSION {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS search_history (
+                    query TEXT PRIMARY KEY,
+                    last_used INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;",
             )?;
         }
         Ok(())
@@ -377,8 +386,56 @@ impl HistoryStore {
              DELETE FROM progress;
              DELETE FROM paths;
              DELETE FROM books;
-             DELETE FROM recent_folders;",
+             DELETE FROM recent_folders;
+             DELETE FROM search_history;",
         )?;
+        Ok(())
+    }
+
+    /// Record a non-empty search query in MRU history (capped at 50 entries).
+    pub fn record_search_query(&self, query: &str) -> Result<(), StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let now = current_unix_secs();
+        self.conn.execute(
+            "INSERT INTO search_history(query, last_used)
+             VALUES (?1, ?2)
+             ON CONFLICT(query) DO UPDATE SET last_used = excluded.last_used",
+            params![trimmed, now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM search_history WHERE query NOT IN (
+                SELECT query FROM search_history ORDER BY last_used DESC, rowid DESC LIMIT 50
+            )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_search_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT query FROM search_history ORDER BY last_used DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_search_query(&self, query: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM search_history WHERE query = ?1",
+            params![query],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_search_history(&self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM search_history", [])?;
         Ok(())
     }
 
@@ -626,5 +683,42 @@ mod tests {
         store.clear_history().expect("clear");
         assert!(store.list_recent_files(20).expect("empty rf").is_empty());
         assert!(store.list_recent_folders(20).expect("empty rd").is_empty());
+    }
+
+    #[test]
+    fn search_history_mru_delete_and_clear() {
+        let store = HistoryStore::open_in_memory().expect("open");
+        store.record_search_query("   ").expect("skip blank");
+        assert!(store.list_search_history(10).expect("empty").is_empty());
+
+        store.record_search_query("묵향").expect("q1");
+        store.record_search_query("무림").expect("q2");
+        store.record_search_query("묵향").expect("q1 refresh");
+        let list = store.list_search_history(10).expect("list");
+        assert_eq!(list.len(), 2);
+        assert!(list.contains(&"묵향".to_string()));
+        assert!(list.contains(&"무림".to_string()));
+
+        store.remove_search_query("무림").expect("remove");
+        assert_eq!(
+            store.list_search_history(10).expect("after del"),
+            vec!["묵향"]
+        );
+
+        store.clear_search_history().expect("clear");
+        assert!(
+            store
+                .list_search_history(10)
+                .expect("after clear")
+                .is_empty()
+        );
+
+        // Cap at 50 entries.
+        for i in 0..60 {
+            store
+                .record_search_query(&format!("검색어{i}"))
+                .expect("cap");
+        }
+        assert_eq!(store.list_search_history(100).expect("capped").len(), 50);
     }
 }

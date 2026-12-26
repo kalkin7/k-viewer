@@ -65,7 +65,10 @@
       "properties": {
         "collapse_blank_lines": { "type": "boolean" },
         "join_wrapped_lines": { "type": "boolean" },
-        "detect_chapters": { "type": "boolean" }
+        "detect_chapters": { "type": "boolean" },
+        "next_file_at_end": { "type": "boolean" },
+        "search_history": { "type": "boolean" },
+        "bookmark_sort": { "type": "string", "enum": ["date_desc", "position_asc"] }
       }
     },
     "mouse": {

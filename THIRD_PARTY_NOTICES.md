@@ -4,7 +4,7 @@
 
 - 프로젝트 버전: `0.1.3`
 - 대상 플랫폼: `x86_64-pc-windows-msvc`
-- 외부 크레이트 수: **341개**
+- 외부 크레이트 수: **344개**
 - 카피레프트(GPL/LGPL/AGPL/SSPL) 감지: **0건**
 - 자체 코드 라이선스: MIT License ([LICENSE](LICENSE))
 - 번들 SQLite3: `rusqlite`(`bundled`)를 통해 포함된 SQLite C 소스는 Public Domain입니다.
@@ -37,8 +37,8 @@
 | `MIT` | 54 |
 | `Apache-2.0 OR MIT` | 26 |
 | `Unicode-3.0` | 22 |
+| `Apache-2.0` | 14 |
 | `MIT/Apache-2.0` | 14 |
-| `Apache-2.0` | 12 |
 | `Unlicense OR MIT` | 9 |
 | `BSD-3-Clause` | 7 |
 | `BSD-2-Clause` | 4 |
@@ -56,6 +56,7 @@
 | `Apache-2.0 OR BSL-1.0` | 1 |
 | `CC0-1.0 OR Apache-2.0` | 1 |
 | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | 1 |
+| `CC0-1.0 OR MIT-0` | 1 |
 
 ## 주요 퍼미시브 라이선스 고지
 
@@ -68,7 +69,7 @@
 - **Zlib**: 원본 출처 왜곡 금지 및 라이선스 고지를 유지해야 합니다.
 - **SQLite (Public Domain)**: `rusqlite` bundled 빌드에 포함된 SQLite는 퍼블릭 도메인입니다.
 
-## 전체 외부 크레이트 목록 (341개)
+## 전체 외부 크레이트 목록 (344개)
 
 | Crate | Version | License | Repository |
 |---|---|---|---|
@@ -221,6 +222,7 @@
 | `loop9` | `0.1.5` | `MIT` | https://gitlab.com/kornelski/loop9.git |
 | `lyon_geom` | `1.0.20` | `MIT OR Apache-2.0` | https://github.com/nical/lyon |
 | `lyon_path` | `1.0.19` | `MIT OR Apache-2.0` | https://github.com/nical/lyon |
+| `lzma-rust2` | `0.16.5` | `Apache-2.0` | https://github.com/hasenbanck/lzma-rust2/ |
 | `maybe-rayon` | `0.1.1` | `MIT` | https://github.com/shssoichiro/maybe-rayon |
 | `memchr` | `2.8.4` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `memmap2` | `0.9.12` | `MIT OR Apache-2.0` | https://github.com/RazrFalcon/memmap2-rs |
@@ -257,6 +259,7 @@
 | `pollster` | `0.4.0` | `Apache-2.0/MIT` | https://github.com/zesterer/pollster |
 | `polycool` | `0.4.0` | `MIT OR Apache-2.0` | https://github.com/linebender/kurbo |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
+| `ppmd-rust` | `1.6.0` | `CC0-1.0 OR MIT-0` | https://github.com/hasenbanck/ppmd-rust |
 | `ppv-lite86` | `0.2.21` | `MIT OR Apache-2.0` | https://github.com/cryptocorrosion/cryptocorrosion |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | https://github.com/dtolnay/proc-macro2 |
 | `profiling` | `1.0.18` | `MIT OR Apache-2.0` | https://github.com/aclysma/profiling |
@@ -300,6 +303,7 @@
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `serde_spanned` | `1.1.3` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
+| `sevenz-rust2` | `0.20.2` | `Apache-2.0` | https://github.com/hasenbanck/sevenz-rust |
 | `sha1_smol` | `1.0.1` | `BSD-3-Clause` | https://github.com/mitsuhiko/sha1-smol |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | https://github.com/comex/rust-shlex |
 | `simd_helpers` | `0.1.1` | `MIT` | https://github.com/lu-zero/simd_helpers |

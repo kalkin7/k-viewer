@@ -36,6 +36,7 @@ pub fn list_folder_entries(dir: &Path) -> Vec<FolderEntry> {
             e.eq_ignore_ascii_case("txt")
                 || e.eq_ignore_ascii_case("epub")
                 || e.eq_ignore_ascii_case("zip")
+                || e.eq_ignore_ascii_case("7z")
         }) {
             files.push(FolderEntry {
                 name,
@@ -65,6 +66,7 @@ mod tests {
         fs::write(dir.join("2화.txt"), b"2").expect("w");
         fs::write(dir.join("3권.epub"), b"e").expect("w");
         fs::write(dir.join("5권.zip"), b"z").expect("w");
+        fs::write(dir.join("6권.7z"), b"7").expect("w");
         fs::write(dir.join("ignore.log"), b"x").expect("w");
         fs::write(dir.join("sub").join("deep.txt"), b"d").expect("w");
 
@@ -72,7 +74,14 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["sub", "2화.txt", "3권.epub", "5권.zip", "10화.txt"]
+            vec![
+                "sub",
+                "2화.txt",
+                "3권.epub",
+                "5권.zip",
+                "6권.7z",
+                "10화.txt"
+            ]
         );
 
         let _ = fs::remove_dir_all(&dir);

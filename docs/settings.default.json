@@ -40,7 +40,10 @@
   "text": {
     "collapse_blank_lines": false,
     "join_wrapped_lines": false,
-    "detect_chapters": true
+    "detect_chapters": true,
+    "next_file_at_end": false,
+    "search_history": true,
+    "bookmark_sort": "date_desc"
   },
   "mouse": {
     "left_zone": "prev_screen",
@@ -90,6 +93,9 @@
     "fullscreen": [
       "F11"
     ],
+    "goto": [
+      "Ctrl+G"
+    ],
     "home": [
       "Ctrl+Home"
     ],
@@ -98,6 +104,9 @@
     ],
     "next_chapter": [
       "Ctrl+PageDown"
+    ],
+    "next_file": [
+      "Alt+PageDown"
     ],
     "next_screen": [
       "Right",
@@ -118,6 +127,9 @@
     ],
     "prev_chapter": [
       "Ctrl+PageUp"
+    ],
+    "prev_file": [
+      "Alt+PageUp"
     ],
     "prev_screen": [
       "Left",

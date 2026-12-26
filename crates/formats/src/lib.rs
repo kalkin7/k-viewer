@@ -1,12 +1,17 @@
 //! Format loaders for k-viewer (M1: multi-encoding TXT, M3: safe ZIP & EPUB 2/3).
 
 pub mod epub;
+pub mod sevenz_txt;
 pub mod zip_safe;
 pub mod zip_txt;
 
 pub use epub::{
     EpubBook, EpubError, EpubSource, epub_fixtures, load_epub, load_epub_bytes,
     load_epub_bytes_with_limits,
+};
+pub use sevenz_txt::{
+    inspect_7z_txt_bytes, inspect_7z_txt_file, inspect_7z_txt_reader, load_7z_txt_entry_from_bytes,
+    load_7z_txt_entry_from_file,
 };
 pub use zip_safe::{
     MAX_IMAGE_PIXELS, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES, SafeZipArchive,
@@ -16,6 +21,34 @@ pub use zip_txt::{
     ZipTxtCatalog, ZipTxtEntry, ZipTxtError, inspect_zip_txt_bytes, inspect_zip_txt_file,
     inspect_zip_txt_reader, load_zip_txt_entry_from_bytes, load_zip_txt_entry_from_file,
 };
+
+pub fn inspect_archive_txt_file(path: &Path) -> Result<ZipTxtCatalog, ZipTxtError> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
+    {
+        inspect_7z_txt_file(path)
+    } else {
+        inspect_zip_txt_file(path)
+    }
+}
+
+pub fn load_archive_txt_entry_from_file(
+    kind: reader_core::ArchiveKind,
+    archive_path: &Path,
+    entry: &ZipTxtEntry,
+    override_encoding: Option<TextEncoding>,
+) -> Result<TxtDocument, ZipTxtError> {
+    match kind {
+        reader_core::ArchiveKind::Zip => {
+            load_zip_txt_entry_from_file(archive_path, entry, override_encoding)
+        }
+        reader_core::ArchiveKind::SevenZ => {
+            load_7z_txt_entry_from_file(archive_path, entry, override_encoding)
+        }
+    }
+}
 
 use encoding_rs::{EUC_KR, UTF_8, UTF_16BE, UTF_16LE};
 use reader_core::{LoadedSection, SectionId};

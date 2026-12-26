@@ -1007,6 +1007,24 @@ fn should_skip_tag(tag: &str) -> bool {
     )
 }
 
+fn collect_ruby_text(node: Node<'_, '_>, out: &mut String) {
+    if node.is_text() {
+        if let Some(t) = node.text() {
+            out.push_str(t);
+        }
+        return;
+    }
+    if node.is_element() {
+        let tag = local_name(node).to_ascii_lowercase();
+        if should_skip_tag(&tag) || tag == "rp" {
+            return;
+        }
+        for child in node.children() {
+            collect_ruby_text(child, out);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_xhtml_node<R: std::io::Read + std::io::Seek>(
     node: Node<'_, '_>,
@@ -1196,6 +1214,29 @@ fn walk_xhtml_node<R: std::io::Read + std::io::Seek>(
         }
         "sup" => {
             next_flags.superscript = true;
+            for child in node.children() {
+                walk_xhtml_node(
+                    child, builder, next_flags, in_quote, in_pre, eff_align, archive,
+                );
+            }
+        }
+        "rp" => {}
+        "rt" => {
+            let mut rt_text = String::new();
+            collect_ruby_text(node, &mut rt_text);
+            let trimmed: String = rt_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !trimmed.is_empty() {
+                if !builder.pending_block_text.is_empty() {
+                    builder.pending_ws = false;
+                }
+                let ruby_flags = InlineFlags {
+                    superscript: true,
+                    ..next_flags
+                };
+                builder.push_text(&format!("({trimmed})"), ruby_flags, false);
+            }
+        }
+        "ruby" | "rb" => {
             for child in node.children() {
                 walk_xhtml_node(
                     child, builder, next_flags, in_quote, in_pre, eff_align, archive,
@@ -1836,6 +1877,33 @@ mod tests {
         assert_eq!(sec.images[1].alt, "그림을 불러올 수 없습니다");
         assert!(sec.images[2].blocked_external);
         assert_eq!(sec.images[2].resource_path, None);
+    }
+
+    #[test]
+    fn t05_epub_ruby_renders_clean_parenthesized_annotations() {
+        let mut zb = ZipBuilder::new();
+        zb.add_stored(
+            "META-INF/container.xml",
+            br#"<container version="1.0"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+        );
+        zb.add_stored(
+            "content.opf",
+            r#"<package version="3.0"><metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">루비 테스트</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#.as_bytes(),
+        );
+        zb.add_stored(
+            "ch1.xhtml",
+            "<html><body><p><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>와 <ruby>無林<rt>무림</rt></ruby></p></body></html>".as_bytes(),
+        );
+        let book = load_epub_bytes(&zb.build(), "ruby").expect("ruby epub");
+        let sec = &book.sections[0];
+        assert_eq!(sec.text, "漢字(かんじ)와 無林(무림)");
+        let sup_texts: Vec<&str> = sec
+            .inline_spans
+            .iter()
+            .filter(|s| s.superscript)
+            .map(|s| &sec.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(sup_texts, vec!["(かんじ)", "(무림)"]);
     }
 
     #[test]

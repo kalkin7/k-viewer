@@ -501,12 +501,30 @@ impl ThemeSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveKind {
+    Zip,
+    SevenZ,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkSort {
+    #[default]
+    DateDesc,
+    PositionAsc,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextSettings {
     pub collapse_blank_lines: bool,
     pub join_wrapped_lines: bool,
     pub detect_chapters: bool,
+    pub next_file_at_end: bool,
+    pub search_history: bool,
+    pub bookmark_sort: BookmarkSort,
 }
 
 impl Default for TextSettings {
@@ -515,6 +533,9 @@ impl Default for TextSettings {
             collapse_blank_lines: false,
             join_wrapped_lines: false,
             detect_chapters: true,
+            next_file_at_end: false,
+            search_history: true,
+            bookmark_sort: BookmarkSort::DateDesc,
         }
     }
 }
@@ -615,7 +636,7 @@ pub struct CommandMeta {
     pub label: &'static str,
 }
 
-/// Ordered metadata for all 34 user-bindable commands (R02 / R07).
+/// Ordered metadata for all 37 user-bindable commands (R02 / R07).
 pub const ALL_COMMANDS: &[CommandMeta] = &[
     // 파일·탭
     CommandMeta {
@@ -693,6 +714,21 @@ pub const ALL_COMMANDS: &[CommandMeta] = &[
         id: "next_chapter",
         category: "이동",
         label: "다음 회차·장",
+    },
+    CommandMeta {
+        id: "prev_file",
+        category: "이동",
+        label: "이전 파일 열기",
+    },
+    CommandMeta {
+        id: "next_file",
+        category: "이동",
+        label: "다음 파일 열기",
+    },
+    CommandMeta {
+        id: "goto",
+        category: "이동",
+        label: "위치/줄 이동",
     },
     CommandMeta {
         id: "next_bookmark",
@@ -899,6 +935,9 @@ pub fn default_keybindings() -> BTreeMap<String, Vec<String>> {
         ("end", &["Ctrl+End"]),
         ("prev_chapter", &["Ctrl+PageUp"]),
         ("next_chapter", &["Ctrl+PageDown"]),
+        ("prev_file", &["Alt+PageUp"]),
+        ("next_file", &["Alt+PageDown"]),
+        ("goto", &["Ctrl+G"]),
         ("next_bookmark", &["F2"]),
         ("prev_bookmark", &["Shift+F2"]),
         ("font_up", &["Ctrl+Plus", "Ctrl+="]),
@@ -948,6 +987,9 @@ pub enum Action {
     End,
     PrevChapter,
     NextChapter,
+    PrevFile,
+    NextFile,
+    Goto,
     NextBookmark,
     PrevBookmark,
     FontUp,
@@ -987,6 +1029,9 @@ impl Action {
             "end" => Self::End,
             "prev_chapter" => Self::PrevChapter,
             "next_chapter" => Self::NextChapter,
+            "prev_file" => Self::PrevFile,
+            "next_file" => Self::NextFile,
+            "goto" => Self::Goto,
             "next_bookmark" => Self::NextBookmark,
             "prev_bookmark" => Self::PrevBookmark,
             "font_up" => Self::FontUp,
@@ -1252,6 +1297,29 @@ pub fn zip_txt_book_key(
     format!("zip:{outer_zip_blake3}:{entry_index}:{normalized_internal_path}")
 }
 
+/// Build an isolated SQLite `books.hash` key for a TXT entry inside a 7z archive.
+pub fn sevenz_txt_book_key(
+    outer_blake3: &str,
+    normalized_internal_path: &str,
+    entry_index: usize,
+) -> String {
+    format!("7z:{outer_blake3}:{entry_index}:{normalized_internal_path}")
+}
+
+pub fn archive_txt_book_key(
+    kind: ArchiveKind,
+    outer_blake3: &str,
+    normalized_internal_path: &str,
+    entry_index: usize,
+) -> String {
+    match kind {
+        ArchiveKind::Zip => zip_txt_book_key(outer_blake3, normalized_internal_path, entry_index),
+        ArchiveKind::SevenZ => {
+            sevenz_txt_book_key(outer_blake3, normalized_internal_path, entry_index)
+        }
+    }
+}
+
 /// Format a virtual path string representing a TXT member inside a ZIP archive.
 pub fn format_zip_member_path(
     zip_path: &std::path::Path,
@@ -1262,6 +1330,30 @@ pub fn format_zip_member_path(
         "{}|zip|{entry_index}|{internal_path}",
         zip_path.to_string_lossy()
     )
+}
+
+/// Format a virtual path string representing a TXT member inside a 7z archive.
+pub fn format_7z_member_path(
+    archive_path: &std::path::Path,
+    entry_index: usize,
+    internal_path: &str,
+) -> String {
+    format!(
+        "{}|7z|{entry_index}|{internal_path}",
+        archive_path.to_string_lossy()
+    )
+}
+
+pub fn format_archive_member_path(
+    kind: ArchiveKind,
+    archive_path: &std::path::Path,
+    entry_index: usize,
+    internal_path: &str,
+) -> String {
+    match kind {
+        ArchiveKind::Zip => format_zip_member_path(archive_path, entry_index, internal_path),
+        ArchiveKind::SevenZ => format_7z_member_path(archive_path, entry_index, internal_path),
+    }
 }
 
 /// Parse a virtual ZIP member path created by `format_zip_member_path`.
@@ -1279,9 +1371,125 @@ pub fn parse_zip_member_path(raw: &str) -> Option<(std::path::PathBuf, usize, St
     ))
 }
 
+/// Parse a virtual 7z member path created by `format_7z_member_path`.
+pub fn parse_7z_member_path(raw: &str) -> Option<(std::path::PathBuf, usize, String)> {
+    let (archive_part, rest) = raw.split_once("|7z|")?;
+    let (idx_str, internal_path) = rest.split_once('|')?;
+    let entry_index = idx_str.parse::<usize>().ok()?;
+    if archive_part.is_empty() || internal_path.is_empty() {
+        return None;
+    }
+    Some((
+        std::path::PathBuf::from(archive_part),
+        entry_index,
+        internal_path.to_string(),
+    ))
+}
+
+/// Parse either a `|zip|` or `|7z|` virtual archive member path.
+pub fn parse_archive_member_path(
+    raw: &str,
+) -> Option<(ArchiveKind, std::path::PathBuf, usize, String)> {
+    if let Some((p, idx, inner)) = parse_zip_member_path(raw) {
+        return Some((ArchiveKind::Zip, p, idx, inner));
+    }
+    if let Some((p, idx, inner)) = parse_7z_member_path(raw) {
+        return Some((ArchiveKind::SevenZ, p, idx, inner));
+    }
+    None
+}
+
+/// Parsed target from `Ctrl+G` jump input (`1200`, `1200줄`, `L1200`, `#1200`, `45%`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GotoTarget {
+    Percent(f32),
+    Line(usize),
+}
+
+pub fn parse_goto_input(input: &str) -> Option<GotoTarget> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(num_str) = trimmed
+        .strip_suffix('%')
+        .or_else(|| trimmed.strip_suffix('％'))
+    {
+        let val = num_str.trim().parse::<f32>().ok()?;
+        if !val.is_finite() {
+            return None;
+        }
+        return Some(GotoTarget::Percent(val.clamp(0.0, 100.0)));
+    }
+    let cleaned = trimmed
+        .strip_prefix('L')
+        .or_else(|| trimmed.strip_prefix('l'))
+        .or_else(|| trimmed.strip_prefix('#'))
+        .unwrap_or(trimmed);
+    let cleaned = cleaned.strip_suffix("줄").unwrap_or(cleaned).trim();
+    let line = cleaned.parse::<usize>().ok()?;
+    Some(GotoTarget::Line(line.max(1)))
+}
+
+/// Convert a 1-based line number into the UTF-8 byte offset of that line's start.
+/// If `one_based_line` exceeds the total line count, returns the start of the last line.
+pub fn line_number_to_byte_offset(text: &str, one_based_line: usize) -> usize {
+    if one_based_line <= 1 || text.is_empty() {
+        return 0;
+    }
+    let target_newlines = one_based_line - 1;
+    let mut seen = 0usize;
+    let mut last_line_start = 0usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            let next = (idx + 1).min(text.len());
+            if next < text.len() {
+                last_line_start = next;
+            }
+            if seen == target_newlines {
+                return next;
+            }
+        }
+    }
+    last_line_start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goto_parse_line_lookup_and_archive_member_paths() {
+        assert_eq!(parse_goto_input("45%"), Some(GotoTarget::Percent(45.0)));
+        assert_eq!(parse_goto_input("150％"), Some(GotoTarget::Percent(100.0)));
+        assert_eq!(parse_goto_input("-5%"), Some(GotoTarget::Percent(0.0)));
+        assert_eq!(parse_goto_input("1200"), Some(GotoTarget::Line(1200)));
+        assert_eq!(parse_goto_input("12줄"), Some(GotoTarget::Line(12)));
+        assert_eq!(parse_goto_input("L3"), Some(GotoTarget::Line(3)));
+        assert_eq!(parse_goto_input("#0"), Some(GotoTarget::Line(1)));
+        assert_eq!(parse_goto_input("   "), None);
+        assert_eq!(parse_goto_input("NaN%"), None);
+
+        let sample = "첫째 줄\n둘째 줄\n셋째 줄";
+        assert_eq!(line_number_to_byte_offset(sample, 1), 0);
+        let l2 = sample.find("둘째").expect("l2");
+        let l3 = sample.find("셋째").expect("l3");
+        assert_eq!(line_number_to_byte_offset(sample, 2), l2);
+        assert_eq!(line_number_to_byte_offset(sample, 3), l3);
+        assert_eq!(line_number_to_byte_offset(sample, 99), l3);
+
+        let p = std::path::Path::new("D:\\novels\\book.7z");
+        let v7 = format_archive_member_path(ArchiveKind::SevenZ, p, 2, "03화.txt");
+        assert_eq!(
+            parse_archive_member_path(&v7),
+            Some((ArchiveKind::SevenZ, p.to_path_buf(), 2, "03화.txt".into()))
+        );
+        assert_eq!(
+            archive_txt_book_key(ArchiveKind::SevenZ, "abc", "03화.txt", 2),
+            "7z:abc:2:03화.txt"
+        );
+    }
 
     #[test]
     fn settings_slots_round_trip_and_default_empty() {

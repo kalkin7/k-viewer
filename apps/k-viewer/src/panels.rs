@@ -11,8 +11,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use reader_core::{
-    MouseZoneAction, StartupBehavior, TextAlignment, ThemeColors, ThemePreset, ViewMode,
-    WrapPolicy, wcag_contrast_ratio,
+    BookmarkSort, MouseZoneAction, StartupBehavior, TextAlignment, ThemeColors, ThemePreset,
+    ViewMode, WrapPolicy, wcag_contrast_ratio,
 };
 
 fn small_btn(
@@ -103,7 +103,7 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                             .p_2()
                             .text_xs()
                             .text_color(muted)
-                            .child("표시할 TXT·EPUB·ZIP 파일이나 하위 폴더가 없습니다."),
+                            .child("표시할 TXT·EPUB·ZIP·7Z 파일이나 하위 폴더가 없습니다."),
                     );
                 } else {
                     for (idx, entry) in app.folder_entries.iter().enumerate() {
@@ -479,6 +479,30 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                 |this, _, _| this.toggle_bookmark_here(),
                 cx,
             ));
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(small_btn(
+                        "bm-sort-date",
+                        "최신순",
+                        app.settings.text.bookmark_sort == BookmarkSort::DateDesc,
+                        ink,
+                        accent,
+                        |this, _, _| this.set_bookmark_sort(BookmarkSort::DateDesc),
+                        cx,
+                    ))
+                    .child(small_btn(
+                        "bm-sort-pos",
+                        "문서 위치순",
+                        app.settings.text.bookmark_sort == BookmarkSort::PositionAsc,
+                        ink,
+                        accent,
+                        |this, _, _| this.set_bookmark_sort(BookmarkSort::PositionAsc),
+                        cx,
+                    )),
+            );
             if app.last_deleted_bookmark.is_some() {
                 col = col.child(small_btn(
                     "bm-undo",
@@ -636,6 +660,99 @@ pub fn render_left_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl
                     app.search_query,
                     app.search_results.len()
                 )));
+            }
+
+            if !app.search_history_items.is_empty() || !app.settings.text.search_history {
+                let hist_head = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("최근 검색어"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(small_btn(
+                                "sr-hist-toggle",
+                                if app.settings.text.search_history {
+                                    "기록 ON"
+                                } else {
+                                    "기록 OFF"
+                                },
+                                app.settings.text.search_history,
+                                ink,
+                                accent,
+                                |this, _, _| this.toggle_search_history(),
+                                cx,
+                            ))
+                            .child(small_btn(
+                                "sr-hist-clear",
+                                "지우기",
+                                false,
+                                muted,
+                                accent,
+                                |this, _, _| this.clear_search_history(),
+                                cx,
+                            )),
+                    );
+                if !app.search_history_items.is_empty() {
+                    let mut chips = div().flex().flex_wrap().gap_1();
+                    for (hi, hq) in app.search_history_items.iter().take(12).enumerate() {
+                        let q_run = hq.clone();
+                        let q_del = hq.clone();
+                        chips = chips.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pl_2()
+                                .pr_1()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(bg)
+                                .border_1()
+                                .border_color(line)
+                                .child(
+                                    div()
+                                        .id(("sr-hq", hi))
+                                        .text_xs()
+                                        .text_color(ink)
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(accent))
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.run_search_from_history(q_run.clone(), w, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(hq.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sr-hq-del", hi))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(ink))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_search_history_item(&q_del);
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        );
+                    }
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(hist_head)
+                            .child(chips),
+                    );
+                } else {
+                    col = col.child(hist_head);
+                }
             }
 
             let show_count = app.search_results.len().min(app.search_display_limit);
@@ -1667,6 +1784,28 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                             accent,
                             |this, _, _| this.toggle_detect_chapters(),
                             cx,
+                        ))
+                        .child(small_btn(
+                            "txt-next-file-end",
+                            "끝 화면에서 다음 파일 열기",
+                            app.settings.text.next_file_at_end,
+                            ink,
+                            accent,
+                            |this, _, _| {
+                                this.settings.text.next_file_at_end =
+                                    !this.settings.text.next_file_at_end;
+                                this.persist_settings_now();
+                            },
+                            cx,
+                        ))
+                        .child(small_btn(
+                            "sr-hist-opt",
+                            "검색어 기록 저장",
+                            app.settings.text.search_history,
+                            ink,
+                            accent,
+                            |this, _, _| this.toggle_search_history(),
+                            cx,
                         )),
                 )
                 .child(
@@ -2113,6 +2252,7 @@ pub fn render_zip_picker_overlay(
     let has_cp949 = picker.catalog.has_cp949_candidates();
     let use_cp949 = picker.use_cp949_names;
 
+    let archive_kind = picker.catalog.kind;
     let mut list = div()
         .id("zip-picker-list")
         .max_h(px(420.0))
@@ -2151,7 +2291,13 @@ pub fn render_zip_picker_overlay(
                 .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(zp) = &zip_path_clone {
-                        this.open_zip_txt_entry(zp, &zip_name_clone, &entry_clone, None);
+                        this.open_zip_txt_entry(
+                            archive_kind,
+                            zp,
+                            &zip_name_clone,
+                            &entry_clone,
+                            None,
+                        );
                     }
                     cx.notify();
                 }))
@@ -2268,7 +2414,9 @@ pub fn render_zip_picker_overlay(
                 .border_color(line)
                 .text_xs()
                 .text_color(muted)
-                .child("중첩된 압축 파일(.zip)은 보안 및 명세에 따라 목록에서 제외했습니다."),
+                .child(
+                    "중첩된 압축 파일(.zip/.7z/.rar)은 보안 및 명세에 따라 목록에서 제외했습니다.",
+                ),
         );
     }
 
@@ -2287,6 +2435,126 @@ pub fn render_zip_picker_overlay(
             gpui::MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 this.zip_picker = None;
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(card)
+        .into_any_element()
+}
+
+pub fn render_goto_overlay(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> impl IntoElement {
+    let colors = app.settings.theme.active_colors();
+    let bar_bg = theme_bar_bg(app.settings.theme.preset, &colors);
+    let bg = hex_to_hsla(&colors.background);
+    let ink = hex_to_hsla(&colors.text);
+    let heading = hex_to_hsla(&colors.heading);
+    let muted = hex_to_hsla(&colors.muted);
+    let accent = theme_accent(app.settings.theme.preset);
+    let line = Hsla { a: 0.16, ..ink };
+    let backdrop: Hsla = gpui::Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.36,
+    }
+    .into();
+
+    app.goto_input.update(cx, |input, _| {
+        input.set_colors(bg, ink, muted, accent, line);
+    });
+
+    let card = div()
+        .id("goto-card")
+        .w(px(380.0))
+        .p_4()
+        .rounded_xl()
+        .bg(bar_bg)
+        .border_1()
+        .border_color(line)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child("위치 / 줄 이동 (Ctrl+G)"),
+                )
+                .child(
+                    div()
+                        .id("goto-close")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla { a: 0.12, ..accent }))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.close_goto(w, cx);
+                            cx.notify();
+                        }))
+                        .child(render_icon(IconName::Close, 14.0, ink)),
+                ),
+        )
+        .child(app.goto_input.clone())
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("예: 1200 또는 1200줄 (줄 번호), 45% (문서 위치)"),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(small_btn(
+                    "goto-cancel",
+                    "취소",
+                    false,
+                    muted,
+                    accent,
+                    |this, w, cx| this.close_goto(w, cx),
+                    cx,
+                ))
+                .child(small_btn(
+                    "goto-submit",
+                    "이동",
+                    true,
+                    ink,
+                    accent,
+                    |this, w, cx| {
+                        let q = this.goto_input.read(cx).text().to_string();
+                        this.submit_goto(q, w, cx);
+                    },
+                    cx,
+                )),
+        );
+
+    div()
+        .id("goto-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(backdrop)
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, w, cx| {
+                this.close_goto(w, cx);
                 cx.notify();
             }),
         )

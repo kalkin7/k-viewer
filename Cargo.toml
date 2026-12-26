@@ -37,6 +37,7 @@ crc32fast = "1.5"
 roxmltree = "0.21"
 percent-encoding = "2.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["ppmd", "deflate"] }
 reader-core = { path = "crates/reader-core" }
 formats = { path = "crates/formats" }
 layout = { path = "crates/layout" }

@@ -15,8 +15,8 @@ mod search_input;
 use assets::{IconName, SimpleTooltip, render_app_icon, render_icon};
 use canvas::{CanvasImageProvider, GpuiMeasurer, ReadingCanvas, SharedLayoutState, make_gpui_font};
 use formats::{
-    EpubBook, TextEncoding, ZipTxtCatalog, ZipTxtEntry, inspect_zip_txt_file, load_epub, load_txt,
-    load_zip_txt_entry_from_file,
+    EpubBook, TextEncoding, ZipTxtCatalog, ZipTxtEntry, inspect_archive_txt_file,
+    load_archive_txt_entry_from_file, load_epub, load_txt,
 };
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -31,13 +31,15 @@ use layout::{
     find_last_rich_page_start, layout_one_page, layout_rich_page, layout_spread_page,
 };
 use reader_core::{
-    Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyCombo, KeyMap,
-    MouseZoneAction, NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings,
-    SettingsSlot, StartupBehavior, ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState,
-    build_cleaned_text, command_label, current_txt_chapter_index, default_keybindings,
-    detect_txt_chapters, effective_keys_for, format_keystroke_spec, format_zip_member_path,
-    next_txt_chapter_offset, parse_hex_color, parse_zip_member_path, prev_txt_chapter_offset,
-    resolve_anchor_in_text, search_sections, zip_txt_book_key,
+    Action, Anchor, ArchiveKind, AsyncGenerationGuard, BookmarkSort, ChromeMode, CleanedTextView,
+    GotoTarget, KeyCombo, KeyMap, MouseZoneAction, NavHistory, RichSection, SearchHit,
+    SearchSectionInput, SectionId, Settings, SettingsSlot, StartupBehavior, ThemeColors,
+    ThemePreset, TxtChapter, ViewMode, WindowState, archive_txt_book_key, build_cleaned_text,
+    command_label, current_txt_chapter_index, default_keybindings, detect_txt_chapters,
+    effective_keys_for, format_archive_member_path, format_keystroke_spec,
+    line_number_to_byte_offset, next_txt_chapter_offset, parse_archive_member_path,
+    parse_goto_input, parse_hex_color, prev_txt_chapter_offset, resolve_anchor_in_text,
+    search_sections,
 };
 use search_input::SearchInput;
 use std::ops::Range;
@@ -217,6 +219,7 @@ pub struct ShortcutCapture {
 
 #[derive(Debug, Clone)]
 pub struct ZipTxtSource {
+    pub kind: ArchiveKind,
     pub zip_path: PathBuf,
     pub entry_index: usize,
     pub internal_path: String,
@@ -405,7 +408,7 @@ impl BookTab {
 
     pub fn storage_path_key(&self) -> String {
         if let Some(zs) = self.zip_source() {
-            format_zip_member_path(&zs.zip_path, zs.entry_index, &zs.internal_path)
+            format_archive_member_path(zs.kind, &zs.zip_path, zs.entry_index, &zs.internal_path)
         } else {
             self.path.to_string_lossy().into_owned()
         }
@@ -545,6 +548,9 @@ pub struct KViewerApp {
     pub image_cache: Arc<Mutex<ImageLruCache>>,
     pub async_guard: AsyncGenerationGuard,
     pub search_input: Entity<SearchInput>,
+    pub search_history_items: Vec<String>,
+    pub goto_open: bool,
+    pub goto_input: Entity<SearchInput>,
     pub search_query: String,
     pub search_in_progress: bool,
     pub search_results: Vec<SearchHit>,
@@ -575,6 +581,7 @@ pub struct KViewerApp {
     verify_mode: bool,
     bench_mode: bool,
     restoring_session: bool,
+    pre_fullscreen_maximized: bool,
     verify_report: Option<PathBuf>,
     ipc_pipe_name: String,
     _ipc_guard: Option<ipc::SingleInstanceGuard>,
@@ -606,6 +613,7 @@ impl KViewerApp {
     fn new(
         focus_handle: FocusHandle,
         search_input: Entity<SearchInput>,
+        goto_input: Entity<SearchInput>,
         initial_path: Option<PathBuf>,
         ipc_pipe_name: String,
         ipc_guard: Option<ipc::SingleInstanceGuard>,
@@ -697,6 +705,9 @@ impl KViewerApp {
             image_cache: Arc::new(Mutex::new(ImageLruCache::new(DEFAULT_IMAGE_CACHE_BYTES))),
             async_guard: AsyncGenerationGuard::new(),
             search_input,
+            search_history_items: Vec::new(),
+            goto_open: false,
+            goto_input,
             search_query: String::new(),
             search_in_progress: false,
             search_results: Vec::new(),
@@ -727,6 +738,7 @@ impl KViewerApp {
             verify_mode,
             bench_mode,
             restoring_session: false,
+            pre_fullscreen_maximized: false,
             verify_report,
             ipc_pipe_name,
             _ipc_guard: ipc_guard,
@@ -764,9 +776,11 @@ impl KViewerApp {
         if let Some(db) = &self.history_db {
             self.recent_files = db.list_recent_files(20).unwrap_or_default();
             self.recent_folders = db.list_recent_folders(20).unwrap_or_default();
+            self.search_history_items = db.list_search_history(20).unwrap_or_default();
         } else {
             self.recent_files.clear();
             self.recent_folders.clear();
+            self.search_history_items.clear();
         }
     }
 
@@ -794,10 +808,18 @@ impl KViewerApp {
     }
 
     pub fn open_or_focus_tab(&mut self, path: &Path, override_enc: Option<TextEncoding>) {
-        // Support virtual ZIP member paths from recent files or state (R06).
+        // Support virtual archive member paths (`|zip|` / `|7z|`) from recent files or state.
         let raw_str = path.to_string_lossy();
-        if let Some((zip_path, entry_index, internal_path)) = parse_zip_member_path(&raw_str) {
-            self.open_zip_member_by_ref(&zip_path, entry_index, &internal_path, override_enc);
+        if let Some((kind, archive_path, entry_index, internal_path)) =
+            parse_archive_member_path(&raw_str)
+        {
+            self.open_zip_member_by_ref(
+                kind,
+                &archive_path,
+                entry_index,
+                &internal_path,
+                override_enc,
+            );
             return;
         }
 
@@ -808,12 +830,12 @@ impl KViewerApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
 
-        let is_zip = canonical
+        let is_archive = canonical
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-        if is_zip {
-            let catalog = match inspect_zip_txt_file(&canonical) {
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
+        if is_archive {
+            let catalog = match inspect_archive_txt_file(&canonical) {
                 Ok(c) => c,
                 Err(err) => {
                     self.last_failed_path = Some(path.to_path_buf());
@@ -822,7 +844,13 @@ impl KViewerApp {
                 }
             };
             if let Some(single) = catalog.single_entry().cloned() {
-                self.open_zip_txt_entry(&canonical, &catalog.zip_name, &single, override_enc);
+                self.open_zip_txt_entry(
+                    catalog.kind,
+                    &canonical,
+                    &catalog.zip_name,
+                    &single,
+                    override_enc,
+                );
             } else {
                 self.error_banner = None;
                 self.zip_picker = Some(ZipPickerState {
@@ -1038,17 +1066,18 @@ impl KViewerApp {
 
     fn open_zip_member_by_ref(
         &mut self,
+        _kind: ArchiveKind,
         zip_path: &Path,
         entry_index: usize,
         internal_path: &str,
         override_enc: Option<TextEncoding>,
     ) {
         let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
-        let catalog = match inspect_zip_txt_file(&canonical) {
+        let catalog = match inspect_archive_txt_file(&canonical) {
             Ok(c) => c,
             Err(err) => {
                 self.last_failed_path = Some(zip_path.to_path_buf());
-                self.error_banner = Some(format!("ZIP 열기 실패: {err}"));
+                self.error_banner = Some(format!("압축 파일 열기 실패: {err}"));
                 return;
             }
         };
@@ -1058,17 +1087,24 @@ impl KViewerApp {
             .find(|e| e.entry_index == entry_index || e.internal_path == internal_path)
             .cloned();
         if let Some(entry) = found {
-            self.open_zip_txt_entry(&canonical, &catalog.zip_name, &entry, override_enc);
+            self.open_zip_txt_entry(
+                catalog.kind,
+                &canonical,
+                &catalog.zip_name,
+                &entry,
+                override_enc,
+            );
         } else {
             self.last_failed_path = Some(zip_path.to_path_buf());
             self.error_banner = Some(format!(
-                "ZIP 안에 지정한 TXT 항목을 찾을 수 없습니다: {internal_path}"
+                "압축 파일 안에 지정한 TXT 항목을 찾을 수 없습니다: {internal_path}"
             ));
         }
     }
 
     pub fn open_zip_txt_entry(
         &mut self,
+        kind: ArchiveKind,
         zip_path: &Path,
         zip_name: &str,
         entry: &ZipTxtEntry,
@@ -1076,7 +1112,7 @@ impl KViewerApp {
     ) {
         let canonical = std::fs::canonicalize(zip_path).unwrap_or_else(|_| zip_path.to_path_buf());
         let member_key =
-            format_zip_member_path(&canonical, entry.entry_index, &entry.internal_path);
+            format_archive_member_path(kind, &canonical, entry.entry_index, &entry.internal_path);
 
         if override_enc.is_none()
             && let Some(idx) = self
@@ -1092,7 +1128,7 @@ impl KViewerApp {
             return;
         }
 
-        let doc = match load_zip_txt_entry_from_file(&canonical, entry, override_enc) {
+        let doc = match load_archive_txt_entry_from_file(kind, &canonical, entry, override_enc) {
             Ok(d) => d,
             Err(err) => {
                 self.last_failed_path = Some(canonical);
@@ -1146,6 +1182,7 @@ impl KViewerApp {
             Vec::new()
         };
         let zip_source = ZipTxtSource {
+            kind,
             zip_path: canonical.clone(),
             entry_index: entry.entry_index,
             internal_path: entry.internal_path.clone(),
@@ -1218,7 +1255,7 @@ impl KViewerApp {
         let Some(zsrc) = self.active_tab_ref().and_then(|t| t.zip_source()).cloned() else {
             return;
         };
-        match inspect_zip_txt_file(&zsrc.zip_path) {
+        match inspect_archive_txt_file(&zsrc.zip_path) {
             Ok(catalog) => {
                 self.zip_picker = Some(ZipPickerState {
                     catalog,
@@ -1243,7 +1280,9 @@ impl KViewerApp {
             return;
         };
         let book_key = match self.tabs[tab_idx].zip_source() {
-            Some(zs) => zip_txt_book_key(&outer_hash, &zs.internal_path, zs.entry_index),
+            Some(zs) => {
+                archive_txt_book_key(zs.kind, &outer_hash, &zs.internal_path, zs.entry_index)
+            }
             None => outer_hash,
         };
         let path_str = self.tabs[tab_idx].storage_path_key();
@@ -1359,6 +1398,23 @@ impl KViewerApp {
         } else {
             self.bookmarks.clear();
         }
+        let sort = self.settings.text.bookmark_sort;
+        let epub_book = self.active_tab_ref().and_then(|t| match &t.content {
+            BookContent::Epub { book, .. } => Some(Arc::clone(book)),
+            BookContent::Txt { .. } => None,
+        });
+        sort_bookmarks(&mut self.bookmarks, sort, |sid| {
+            epub_book
+                .as_ref()
+                .and_then(|b| b.find_spine_by_section_id(sid))
+                .unwrap_or(0)
+        });
+    }
+
+    pub fn set_bookmark_sort(&mut self, sort: BookmarkSort) {
+        self.settings.text.bookmark_sort = sort;
+        self.refresh_bookmarks();
+        self.persist_settings_now();
     }
 
     pub fn ensure_active_book_id(&mut self) -> Option<i64> {
@@ -1568,6 +1624,12 @@ impl KViewerApp {
             self.search_active_idx = None;
             return;
         }
+        if self.settings.text.search_history
+            && let Some(db) = &self.history_db
+        {
+            let _ = db.record_search_query(&trimmed);
+            self.search_history_items = db.list_search_history(20).unwrap_or_default();
+        }
         let raw_preview = self.txt_raw_preview;
         let (doc_id, inputs, origin_candidate) = {
             let Some(tab) = self.active_tab_ref() else {
@@ -1659,6 +1721,97 @@ impl KViewerApp {
         self.jump_to_search_hit(next, true);
     }
 
+    pub fn run_search_from_history(
+        &mut self,
+        query: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let si = self.search_input.clone();
+        let q_set = query.clone();
+        si.update(cx, |input, cx| {
+            input.set_text(&q_set, window);
+            cx.notify();
+        });
+        self.start_search(query, cx);
+    }
+
+    pub fn remove_search_history_item(&mut self, query: &str) {
+        if let Some(db) = &self.history_db {
+            let _ = db.remove_search_query(query);
+            self.search_history_items = db.list_search_history(20).unwrap_or_default();
+        }
+    }
+
+    pub fn clear_search_history(&mut self) {
+        if let Some(db) = &self.history_db {
+            let _ = db.clear_search_history();
+            self.search_history_items.clear();
+            self.status_banner = Some("검색어 기록을 모두 삭제했습니다.".into());
+        }
+    }
+
+    pub fn toggle_search_history(&mut self) {
+        self.settings.text.search_history = !self.settings.text.search_history;
+        self.persist_settings_now();
+    }
+
+    pub fn open_goto_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.status_banner = Some("열린 문서가 없습니다.".into());
+            return;
+        }
+        self.goto_open = true;
+        let gi = self.goto_input.clone();
+        gi.update(cx, |input, cx| {
+            input.clear(window);
+            input.focus(window, cx);
+            cx.notify();
+        });
+    }
+
+    pub fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_open = false;
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn submit_goto(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = parse_goto_input(&raw) else {
+            self.status_banner = Some("이동 위치를 인식할 수 없습니다 (예: 1200, 45%).".into());
+            return;
+        };
+        let raw_preview = self.txt_raw_preview;
+        match target {
+            GotoTarget::Percent(pct) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+                    let cur_anchor =
+                        Anchor::from_text(tab.current_section_id(), tab.current_text(), cur_orig);
+                    tab.nav_history.push(cur_anchor);
+                }
+                self.seek_to_ratio((pct / 100.0).clamp(0.0, 1.0));
+                self.status_banner = Some(format!("{pct:.0}% 위치로 이동했습니다."));
+            }
+            GotoTarget::Line(line_no) => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let cur_orig = tab.display_to_orig(tab.history.current_start(), raw_preview);
+                    let cur_anchor =
+                        Anchor::from_text(tab.current_section_id(), tab.current_text(), cur_orig);
+                    tab.nav_history.push(cur_anchor);
+                    let orig_off = line_number_to_byte_offset(tab.current_text(), line_no);
+                    let disp_off = tab.orig_to_display(orig_off, raw_preview);
+                    tab.history.reset_to_offset(disp_off);
+                    tab.scroll_pixel_offset = 0.0;
+                    tab.selection = None;
+                }
+                self.mark_progress_dirty();
+                self.status_banner = Some(format!("{line_no}번째 줄로 이동했습니다."));
+            }
+        }
+        self.goto_open = false;
+        self.focus_handle.focus(window, cx);
+    }
+
     pub fn apply_txt_cleanup_settings(&mut self) {
         let collapse = self.settings.text.collapse_blank_lines;
         let join = self.settings.text.join_wrapped_lines;
@@ -1715,8 +1868,8 @@ impl KViewerApp {
             }
         }
         if let Some(active_key) = active_path {
-            let active_is_zip = parse_zip_member_path(&active_key).is_some();
-            let active_canon = if active_is_zip {
+            let active_is_archive = parse_archive_member_path(&active_key).is_some();
+            let active_canon = if active_is_archive {
                 None
             } else {
                 std::fs::canonicalize(&active_key).ok()
@@ -1725,7 +1878,7 @@ impl KViewerApp {
                 if t.storage_path_key() == active_key {
                     return true;
                 }
-                if !active_is_zip
+                if !active_is_archive
                     && t.zip_source().is_none()
                     && let Some(ref ac) = active_canon
                 {
@@ -1753,17 +1906,44 @@ impl KViewerApp {
     }
 
     fn save_window_state_now(&self, window: &Window) {
+        let prev = load_window_state(&self.state_path);
         let sz = window.viewport_size();
-        let ws = WindowState {
-            width: sz.width.as_f32(),
-            height: sz.height.as_f32(),
-            x: None,
-            y: None,
-            maximized: false,
-            open_tabs: self.tabs.iter().map(|t| t.storage_path_key()).collect(),
-            active_tab_path: self.active_tab_ref().map(|t| t.storage_path_key()),
-        };
+        let ws = compute_saved_window_state(
+            &prev,
+            sz.width.as_f32(),
+            sz.height.as_f32(),
+            window.is_fullscreen(),
+            window.is_maximized(),
+            self.pre_fullscreen_maximized,
+            self.tabs.iter().map(|t| t.storage_path_key()).collect(),
+            self.active_tab_ref().map(|t| t.storage_path_key()),
+        );
         let _ = save_window_state(&self.state_path, &ws);
+    }
+
+    fn toggle_fullscreen_preserving_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_fullscreen() {
+            self.pre_fullscreen_maximized = window.is_maximized();
+            window.toggle_fullscreen();
+            return;
+        }
+        let restore_max = self.pre_fullscreen_maximized;
+        self.pre_fullscreen_maximized = false;
+        window.toggle_fullscreen();
+        if restore_max {
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    let _ = cx.update(|w, _| {
+                        if !w.is_fullscreen() && !w.is_maximized() {
+                            w.zoom_window();
+                        }
+                    });
+                })
+                .detach();
+        }
     }
 
     fn mark_progress_dirty(&mut self) {
@@ -1836,7 +2016,7 @@ impl KViewerApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("책 파일 열기 (TXT, EPUB, ZIP)")),
+            prompt: Some(SharedString::from("책 파일 열기 (TXT, EPUB, ZIP, 7Z)")),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -1884,7 +2064,7 @@ impl KViewerApp {
                 utf8_flag: zs.utf8_flag,
                 uncompressed_size: zs.uncompressed_size,
             };
-            self.open_zip_txt_entry(&zs.zip_path, &zs.zip_name, &entry, Some(enc));
+            self.open_zip_txt_entry(zs.kind, &zs.zip_path, &zs.zip_name, &entry, Some(enc));
         } else if let Some(path) = self.active_tab_ref().map(|t| t.path.clone()) {
             self.open_or_focus_tab(&path, Some(enc));
         }
@@ -1946,6 +2126,150 @@ impl KViewerApp {
             let keep = tab.history.current_start();
             tab.history.reset_to_offset(keep);
         }
+    }
+
+    pub fn adjust_line_height(&mut self, delta: f32) {
+        let next = ((self.settings.font.line_height + delta) * 10.0).round() / 10.0;
+        self.settings.font.line_height = next.clamp(1.1, 2.5);
+        if let Some(tab) = self.active_tab_mut() {
+            let keep = tab.history.current_start();
+            tab.history.reset_to_offset(keep);
+        }
+        self.persist_settings_now();
+        self.status_banner = Some(format!("행간: {:.1}배", self.settings.font.line_height));
+    }
+
+    pub fn adjust_letter_spacing(&mut self, delta: f32) {
+        let next = ((self.settings.font.letter_px + delta) * 10.0).round() / 10.0;
+        self.settings.font.letter_px = next.clamp(-1.0, 5.0);
+        if let Some(tab) = self.active_tab_mut() {
+            let keep = tab.history.current_start();
+            tab.history.reset_to_offset(keep);
+        }
+        self.persist_settings_now();
+        self.status_banner = Some(format!("자간: {:.1}px", self.settings.font.letter_px));
+    }
+
+    pub fn open_adjacent_file(&mut self, forward: bool) -> bool {
+        let Some((cur_path, zsrc)) = self
+            .active_tab_ref()
+            .map(|t| (t.path.clone(), t.zip_source().cloned()))
+        else {
+            self.status_banner = Some("열린 문서가 없습니다.".into());
+            return false;
+        };
+
+        // 1. Inside a multi-TXT archive: step to adjacent entry first.
+        if let Some(zs) = zsrc
+            && let Ok(catalog) = inspect_archive_txt_file(&zs.zip_path)
+            && let Some(pos) = catalog
+                .entries
+                .iter()
+                .position(|e| e.entry_index == zs.entry_index)
+            && let Some(next_i) = find_adjacent_entry_index(catalog.entries.len(), pos, forward)
+        {
+            let next_entry = catalog.entries[next_i].clone();
+            let prev_idx = self.active_tab;
+            let tabs_before = self.tabs.len();
+            self.open_zip_txt_entry(
+                catalog.kind,
+                &zs.zip_path,
+                &catalog.zip_name,
+                &next_entry,
+                None,
+            );
+            if self.tabs.len() > tabs_before && prev_idx < self.tabs.len() {
+                self.tabs.remove(prev_idx);
+                if self.active_tab > prev_idx {
+                    self.active_tab -= 1;
+                }
+                self.save_session_tabs_now();
+            }
+            self.status_banner = Some(format!("파일 이동: {}", next_entry.display_name));
+            return true;
+        }
+
+        // 2. Same folder natural-sorted sibling file (`.txt`, `.epub`, `.zip`, `.7z`).
+        let Some(parent) = cur_path.parent() else {
+            self.status_banner = Some("상위 폴더를 확인할 수 없습니다.".into());
+            return false;
+        };
+        let files: Vec<FolderEntry> = list_folder_entries(parent)
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .collect();
+        let cur_canon = std::fs::canonicalize(&cur_path).unwrap_or_else(|_| cur_path.clone());
+        let Some(cur_pos) = files.iter().position(|e| {
+            let ec = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
+            ec == cur_canon
+        }) else {
+            self.status_banner = Some("현재 폴더에서 이 파일을 찾을 수 없습니다.".into());
+            return false;
+        };
+        let Some(next_idx) = find_adjacent_entry_index(files.len(), cur_pos, forward) else {
+            self.status_banner = Some(
+                if forward {
+                    "폴더의 마지막 파일입니다."
+                } else {
+                    "폴더의 첫 번째 파일입니다."
+                }
+                .into(),
+            );
+            return false;
+        };
+
+        let target = &files[next_idx];
+        let target_path = target.path.clone();
+        let target_name = target.name.clone();
+        let prev_idx = self.active_tab;
+        let tabs_before = self.tabs.len();
+
+        let is_archive = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
+        if is_archive {
+            match inspect_archive_txt_file(&target_path) {
+                Ok(catalog) => {
+                    let chosen = if forward {
+                        catalog.entries.first().cloned()
+                    } else {
+                        catalog.entries.last().cloned()
+                    };
+                    if let Some(entry) = chosen {
+                        self.open_zip_txt_entry(
+                            catalog.kind,
+                            &target_path,
+                            &catalog.zip_name,
+                            &entry,
+                            None,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.last_failed_path = Some(target_path);
+                    self.error_banner = Some(format!("'{target_name}' 열기 실패: {err}"));
+                    return false;
+                }
+            }
+        } else {
+            self.open_or_focus_tab(&target_path, None);
+        }
+
+        if self.tabs.len() == tabs_before && self.error_banner.is_some() {
+            return false;
+        }
+        if self.tabs.len() > tabs_before && prev_idx < self.tabs.len() {
+            self.tabs.remove(prev_idx);
+            if self.active_tab > prev_idx {
+                self.active_tab -= 1;
+            }
+            self.save_session_tabs_now();
+        }
+        if let Some(title) = self.active_tab_ref().map(|t| t.title.clone()) {
+            self.status_banner = Some(format!("파일 이동: {title}"));
+        }
+        true
     }
 
     fn open_settings(&mut self, window: &Window) {
@@ -2217,10 +2541,12 @@ impl KViewerApp {
             .unwrap_or((0, true, 600.0));
         let mode = self.settings.view.mode;
         let line_h = (self.settings.font.size_px * self.settings.font.line_height).round();
+        let next_file_at_end = self.settings.text.next_file_at_end;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
         tab.selection = None;
+        let mut hit_book_end = false;
         if !reached_eof {
             if mode == ViewMode::Scroll {
                 tab.scroll_pixel_offset =
@@ -2239,8 +2565,13 @@ impl KViewerApp {
             *current_spine = next_sp;
             tab.history.go_home();
             tab.scroll_pixel_offset = 0.0;
+        } else {
+            hit_book_end = true;
         }
         self.mark_progress_dirty();
+        if hit_book_end && next_file_at_end {
+            self.open_adjacent_file(true);
+        }
     }
 
     fn prev_screen(&mut self, window: &Window) {
@@ -2482,6 +2813,13 @@ impl KViewerApp {
                     self.mark_progress_dirty();
                 }
             }
+            Action::PrevFile => {
+                self.open_adjacent_file(false);
+            }
+            Action::NextFile => {
+                self.open_adjacent_file(true);
+            }
+            Action::Goto => self.open_goto_modal(window, cx),
             Action::Home => {
                 if let Some(tab) = self.active_tab_mut() {
                     if let BookContent::Epub {
@@ -2590,10 +2928,12 @@ impl KViewerApp {
             Action::PrevBookmark => self.cycle_bookmark(false),
             Action::ToggleFocus => self.toggle_focus_mode(),
             Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools, window),
-            Action::ToggleFullscreen => window.toggle_fullscreen(),
+            Action::ToggleFullscreen => self.toggle_fullscreen_preserving_state(window, cx),
             Action::Cancel => {
                 if self.capturing_shortcut.is_some() {
                     self.capturing_shortcut = None;
+                } else if self.goto_open {
+                    self.close_goto(window, cx);
                 } else if self.zip_picker.is_some() {
                     self.zip_picker = None;
                 } else if self.settings_open {
@@ -2606,15 +2946,17 @@ impl KViewerApp {
                     self.error_banner = None;
                     self.status_banner = None;
                 } else if window.is_fullscreen() {
-                    window.toggle_fullscreen();
+                    self.toggle_fullscreen_preserving_state(window, cx);
                 }
             }
         }
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Never intercept reader shortcuts while IME search input is focused (T08).
-        if self.search_input.read(cx).is_focused(window) {
+        // Never intercept reader shortcuts while IME search/goto input is focused (T08).
+        if self.search_input.read(cx).is_focused(window)
+            || self.goto_input.read(cx).is_focused(window)
+        {
             return;
         }
         let ks = &ev.keystroke;
@@ -2656,8 +2998,12 @@ impl KViewerApp {
         if dy.abs() < 0.01 {
             return;
         }
-        if ev.modifiers.control {
+        if ev.modifiers.control && ev.modifiers.shift && !ev.modifiers.alt {
+            self.adjust_letter_spacing(if dy > 0.0 { 0.1 } else { -0.1 });
+        } else if ev.modifiers.control && !ev.modifiers.shift && !ev.modifiers.alt {
             self.adjust_font_size(if dy > 0.0 { 1.0 } else { -1.0 });
+        } else if ev.modifiers.shift && !ev.modifiers.control && !ev.modifiers.alt {
+            self.adjust_line_height(if dy > 0.0 { 0.1 } else { -0.1 });
         } else if self.settings.view.mode == ViewMode::Scroll {
             let (reached_eof, line_step) = self
                 .layout_state
@@ -4009,7 +4355,7 @@ impl Render for KViewerApp {
                             IconName::Fullscreen,
                             "전체 화면 · F11",
                             window.is_fullscreen(),
-                            |_, w, _| w.toggle_fullscreen(),
+                            |t, w, cx| t.toggle_fullscreen_preserving_state(w, cx),
                             cx,
                         )),
                 );
@@ -4174,6 +4520,9 @@ impl Render for KViewerApp {
         if self.zip_picker.is_some() {
             root = root.child(panels::render_zip_picker_overlay(self, cx));
         }
+        if self.goto_open {
+            root = root.child(panels::render_goto_overlay(self, cx));
+        }
 
         root
     }
@@ -4281,9 +4630,91 @@ fn reset_all_shortcuts(settings: &mut Settings) -> KeyMap {
     KeyMap::from_settings(settings).0
 }
 
+fn find_adjacent_entry_index(len: usize, cur: usize, forward: bool) -> Option<usize> {
+    if len == 0 || cur >= len {
+        return None;
+    }
+    if forward {
+        if cur + 1 < len { Some(cur + 1) } else { None }
+    } else if cur > 0 {
+        Some(cur - 1)
+    } else {
+        None
+    }
+}
+
+fn sort_bookmarks(
+    bookmarks: &mut [BookmarkRecord],
+    sort: BookmarkSort,
+    section_idx: impl Fn(&SectionId) -> usize,
+) {
+    match sort {
+        BookmarkSort::DateDesc => {
+            bookmarks.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        }
+        BookmarkSort::PositionAsc => {
+            bookmarks.sort_by_key(|b| {
+                (
+                    section_idx(&b.anchor.section_id),
+                    b.anchor.utf8_byte_offset,
+                    b.id,
+                )
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_saved_window_state(
+    prev: &WindowState,
+    width: f32,
+    height: f32,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    pre_fullscreen_maximized: bool,
+    open_tabs: Vec<String>,
+    active_tab_path: Option<String>,
+) -> WindowState {
+    if is_fullscreen {
+        WindowState {
+            width: prev.width,
+            height: prev.height,
+            x: prev.x,
+            y: prev.y,
+            maximized: pre_fullscreen_maximized,
+            open_tabs,
+            active_tab_path,
+        }
+    } else if is_maximized {
+        WindowState {
+            width: prev.width,
+            height: prev.height,
+            x: prev.x,
+            y: prev.y,
+            maximized: true,
+            open_tabs,
+            active_tab_path,
+        }
+    } else {
+        WindowState {
+            width,
+            height,
+            x: None,
+            y: None,
+            maximized: false,
+            open_tabs,
+            active_tab_path,
+        }
+    }
+}
+
 fn startup_entry_exists(raw_path: &str) -> bool {
-    if let Some((zip_path, _, _)) = parse_zip_member_path(raw_path) {
-        zip_path.exists()
+    if let Some((_, archive_path, _, _)) = parse_archive_member_path(raw_path) {
+        archive_path.exists()
     } else {
         Path::new(raw_path).exists()
     }
@@ -4354,8 +4785,13 @@ fn main() {
             let win_h = saved_state.height.clamp(480.0, 2160.0);
 
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let window_bounds = if saved_state.maximized && !cli.m2_verify && !cli.m6_bench {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("k-viewer")),
                     appears_transparent: true,
@@ -4377,6 +4813,8 @@ fn main() {
                 let view: Entity<KViewerApp> = cx.new(|cx| {
                     let weak: gpui::WeakEntity<KViewerApp> = cx.weak_entity();
                     let weak_cancel = weak.clone();
+                    let weak_goto = weak.clone();
+                    let weak_goto_cancel = weak.clone();
                     let search_focus = cx.focus_handle();
                     let def_colors = ThemeColors::paper();
                     let search_input = cx.new(|_| {
@@ -4404,9 +4842,37 @@ fn main() {
                             }),
                         )
                     });
+                    let goto_focus = cx.focus_handle();
+                    let goto_input = cx.new(|_| {
+                        SearchInput::new(
+                            goto_focus,
+                            hex_to_hsla(&def_colors.background),
+                            hex_to_hsla(&def_colors.text),
+                            hex_to_hsla(&def_colors.muted),
+                            theme_accent(ThemePreset::Paper),
+                            Hsla {
+                                a: 0.16,
+                                ..hex_to_hsla(&def_colors.text)
+                            },
+                            Rc::new(move |q, w, cx| {
+                                let _ = weak_goto.update(cx, |app, cx| {
+                                    app.submit_goto(q, w, cx);
+                                    cx.notify();
+                                });
+                            }),
+                            Rc::new(move |w, cx| {
+                                let _ = weak_goto_cancel.update(cx, |app, cx| {
+                                    app.close_goto(w, cx);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .with_placeholder("줄 번호(예: 1200) 또는 위치(예: 45%)")
+                    });
                     KViewerApp::new(
                         focus,
                         search_input,
+                        goto_input,
                         initial_path,
                         pipe_name,
                         taken_guard,
@@ -4459,6 +4925,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use formats::{inspect_zip_txt_file, load_zip_txt_entry_from_file};
+    use reader_core::{format_zip_member_path, zip_txt_book_key};
 
     #[test]
     fn t07_stale_search_guard_and_cancellation() {
@@ -5133,5 +5601,85 @@ mod tests {
         assert_eq!(skipped, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmark_sorting_and_fullscreen_state_preservation() {
+        let mk_bm = |id: i64, sec: &str, off: usize, ts: i64| BookmarkRecord {
+            id,
+            book_id: 1,
+            anchor: Anchor {
+                section_id: SectionId(sec.into()),
+                utf8_byte_offset: off,
+                context_before: String::new(),
+                context_after: String::new(),
+                extract_version: 1,
+            },
+            excerpt: format!("bm-{id}"),
+            created_at: ts,
+        };
+        let mut bms = vec![
+            mk_bm(1, "epub:1:ch2", 20, 100),
+            mk_bm(2, "epub:0:ch1", 80, 300),
+            mk_bm(3, "epub:0:ch1", 10, 200),
+        ];
+        sort_bookmarks(&mut bms, BookmarkSort::DateDesc, |_| 0);
+        let ids_date: Vec<_> = bms.iter().map(|b| b.id).collect();
+        assert_eq!(ids_date, vec![2, 3, 1]);
+
+        sort_bookmarks(&mut bms, BookmarkSort::PositionAsc, |sid| {
+            if sid.0.starts_with("epub:1:") { 1 } else { 0 }
+        });
+        let ids_pos: Vec<_> = bms.iter().map(|b| b.id).collect();
+        assert_eq!(ids_pos, vec![3, 2, 1]);
+
+        let prev = WindowState {
+            width: 1200.0,
+            height: 820.0,
+            x: Some(40.0),
+            y: Some(30.0),
+            maximized: false,
+            open_tabs: Vec::new(),
+            active_tab_path: None,
+        };
+        let fs_from_max = compute_saved_window_state(
+            &prev,
+            3840.0,
+            2160.0,
+            true,
+            false,
+            true,
+            vec!["a.txt".into()],
+            Some("a.txt".into()),
+        );
+        assert_eq!(fs_from_max.width, 1200.0);
+        assert_eq!(fs_from_max.height, 820.0);
+        assert!(fs_from_max.maximized);
+
+        let fs_from_win =
+            compute_saved_window_state(&prev, 3840.0, 2160.0, true, false, false, vec![], None);
+        assert_eq!(fs_from_win.width, 1200.0);
+        assert!(!fs_from_win.maximized);
+
+        let max_state =
+            compute_saved_window_state(&prev, 2560.0, 1440.0, false, true, false, vec![], None);
+        assert_eq!(max_state.width, 1200.0);
+        assert!(max_state.maximized);
+
+        let win_state =
+            compute_saved_window_state(&prev, 980.0, 700.0, false, false, false, vec![], None);
+        assert_eq!(win_state.width, 980.0);
+        assert_eq!(win_state.height, 700.0);
+        assert!(!win_state.maximized);
+    }
+
+    #[test]
+    fn adjacent_file_index_bounds() {
+        assert_eq!(find_adjacent_entry_index(0, 0, true), None);
+        assert_eq!(find_adjacent_entry_index(3, 0, false), None);
+        assert_eq!(find_adjacent_entry_index(3, 0, true), Some(1));
+        assert_eq!(find_adjacent_entry_index(3, 2, false), Some(1));
+        assert_eq!(find_adjacent_entry_index(3, 2, true), None);
+        assert_eq!(find_adjacent_entry_index(3, 5, true), None);
     }
 }

@@ -14,3 +14,7 @@ crc32fast.workspace = true
 roxmltree.workspace = true
 percent-encoding.workspace = true
 image.workspace = true
+sevenz-rust2.workspace = true
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["compress"] }

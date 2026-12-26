@@ -5,7 +5,7 @@
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Pixels, Point, Render, Styled, TextRun, UTF16Selection, Window, canvas, div, px,
+    Pixels, Point, Render, SharedString, Styled, TextRun, UTF16Selection, Window, canvas, div, px,
 };
 use std::ops::Range;
 use std::rc::Rc;
@@ -208,6 +208,7 @@ pub struct SearchInput {
     pub muted: Hsla,
     pub accent: Hsla,
     pub border: Hsla,
+    placeholder: SharedString,
     last_bounds: Option<Bounds<Pixels>>,
     on_submit: SubmitCallback,
     on_cancel: CancelCallback,
@@ -233,10 +234,21 @@ impl SearchInput {
             muted,
             accent,
             border,
+            placeholder: SharedString::from("검색어 입력 (한글 IME)"),
             last_bounds: None,
             on_submit,
             on_cancel,
         }
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn set_text(&mut self, text: &str, window: &Window) {
+        self.state.set_text(text);
+        window.notify_text_input_changed(&self.focus_handle);
     }
 
     pub fn set_colors(&mut self, bg: Hsla, fg: Hsla, muted: Hsla, accent: Hsla, border: Hsla) {
@@ -398,9 +410,9 @@ impl Render for SearchInput {
                 .when_underline_composing(is_composing, accent)
                 .child(if focused { format!("{t}|") } else { t }),
             None => div().text_xs().text_color(muted).child(if focused {
-                "|"
+                SharedString::from("|")
             } else {
-                "검색어 입력 (한글 IME)"
+                self.placeholder.clone()
             }),
         };
 
