@@ -1669,6 +1669,189 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         )),
                 )
         }
+        SettingsTab::Shortcuts => {
+            let mut col = div().flex().flex_col().gap_2().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("변경 또는 + 클릭 후 원하는 키 조합을 누르세요 (Esc 취소)."),
+                    )
+                    .child(small_btn(
+                        "sc-reset-all",
+                        "기본값",
+                        false,
+                        ink,
+                        accent,
+                        |this, _, _| this.reset_shortcuts_only(),
+                        cx,
+                    )),
+            );
+
+            if let Some(msg) = &app.shortcut_conflict_msg {
+                col = col.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(hex_to_hsla("#D97706"))
+                        .text_xs()
+                        .text_color(hex_to_hsla("#D97706"))
+                        .child(msg.clone()),
+                );
+            }
+
+            const CATEGORIES: &[&str] = &["파일·탭", "이동", "보기·서체", "도구"];
+            for cat in CATEGORIES {
+                col = col.child(
+                    div()
+                        .mt_2()
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(line)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(heading)
+                        .child(*cat),
+                );
+                for cmd in reader_core::ALL_COMMANDS
+                    .iter()
+                    .filter(|c| c.category == *cat)
+                {
+                    let is_capturing = app
+                        .capturing_shortcut
+                        .as_ref()
+                        .is_some_and(|cap| cap.command_id == cmd.id);
+                    let keys = reader_core::effective_keys_for(&app.settings, cmd.id);
+                    let cmd_id_replace = cmd.id.to_string();
+                    let cmd_id_add = cmd.id.to_string();
+
+                    let mut pills = div().flex().flex_wrap().items_center().gap_1();
+                    if is_capturing {
+                        pills = pills.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(Hsla { a: 0.16, ..accent })
+                                .text_xs()
+                                .text_color(accent)
+                                .child("키 조합을 누르세요... (Esc 취소)"),
+                        );
+                    } else if keys.is_empty() {
+                        pills = pills.child(div().text_xs().text_color(muted).child("(해제됨)"));
+                    } else {
+                        for (kidx, kspec) in keys.iter().enumerate() {
+                            let cmd_id_del = cmd.id.to_string();
+                            pills = pills.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .pl_2()
+                                    .pr_1()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(bar_bg)
+                                    .border_1()
+                                    .border_color(line)
+                                    .text_xs()
+                                    .text_color(ink)
+                                    .child(kspec.clone())
+                                    .child(
+                                        div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "sc-del-{}-{kidx}",
+                                                cmd.id
+                                            )))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_color(muted)
+                                            .hover(|s| s.bg(Hsla { a: 0.14, ..accent }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_shortcut_binding(&cmd_id_del, kidx);
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            );
+                        }
+                    }
+
+                    let mut actions = div().flex().items_center().gap_1();
+                    if is_capturing {
+                        actions = actions.child(small_btn(
+                            gpui::SharedString::from(format!("sc-cancel-{}", cmd.id)),
+                            "취소",
+                            true,
+                            ink,
+                            accent,
+                            |this, _, _| this.cancel_shortcut_capture(),
+                            cx,
+                        ));
+                    } else {
+                        actions = actions
+                            .child(small_btn(
+                                gpui::SharedString::from(format!("sc-set-{}", cmd.id)),
+                                "변경",
+                                false,
+                                ink,
+                                accent,
+                                move |this, w, cx| {
+                                    this.start_shortcut_capture(
+                                        cmd_id_replace.clone(),
+                                        false,
+                                        w,
+                                        cx,
+                                    )
+                                },
+                                cx,
+                            ))
+                            .child(small_btn(
+                                gpui::SharedString::from(format!("sc-add-{}", cmd.id)),
+                                "+",
+                                false,
+                                ink,
+                                accent,
+                                move |this, w, cx| {
+                                    this.start_shortcut_capture(cmd_id_add.clone(), true, w, cx)
+                                },
+                                cx,
+                            ));
+                    }
+
+                    col = col.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(if is_capturing { accent } else { line })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(heading).child(cmd.label))
+                                    .child(actions),
+                            )
+                            .child(pills),
+                    );
+                }
+            }
+            col
+        }
     };
 
     div()
@@ -1700,7 +1883,7 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(heading)
-                        .child("독서 설정"),
+                        .child("환경 설정"),
                 )
                 .child(
                     div()
@@ -1734,7 +1917,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     app.settings_tab == SettingsTab::Typo,
                     ink,
                     accent,
-                    |this, _, _| this.settings_tab = SettingsTab::Typo,
+                    |this, _, _| {
+                        this.capturing_shortcut = None;
+                        this.settings_tab = SettingsTab::Typo;
+                    },
                     cx,
                 ))
                 .child(small_btn(
@@ -1743,7 +1929,10 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     app.settings_tab == SettingsTab::Colors,
                     ink,
                     accent,
-                    |this, _, _| this.settings_tab = SettingsTab::Colors,
+                    |this, _, _| {
+                        this.capturing_shortcut = None;
+                        this.settings_tab = SettingsTab::Colors;
+                    },
                     cx,
                 ))
                 .child(small_btn(
@@ -1752,7 +1941,22 @@ pub fn render_settings_panel(app: &KViewerApp, cx: &mut Context<KViewerApp>) -> 
                     app.settings_tab == SettingsTab::Controls,
                     ink,
                     accent,
-                    |this, _, _| this.settings_tab = SettingsTab::Controls,
+                    |this, _, _| {
+                        this.capturing_shortcut = None;
+                        this.settings_tab = SettingsTab::Controls;
+                    },
+                    cx,
+                ))
+                .child(small_btn(
+                    "st-shortcuts",
+                    "단축키",
+                    app.settings_tab == SettingsTab::Shortcuts,
+                    ink,
+                    accent,
+                    |this, _, _| {
+                        this.capturing_shortcut = None;
+                        this.settings_tab = SettingsTab::Shortcuts;
+                    },
                     cx,
                 )),
         )

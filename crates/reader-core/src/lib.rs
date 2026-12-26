@@ -598,6 +598,279 @@ impl Default for WindowState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandMeta {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+}
+
+/// Ordered metadata for all 34 user-bindable commands (R02 / R07).
+pub const ALL_COMMANDS: &[CommandMeta] = &[
+    // 파일·탭
+    CommandMeta {
+        id: "open",
+        category: "파일·탭",
+        label: "파일 열기",
+    },
+    CommandMeta {
+        id: "open_folder",
+        category: "파일·탭",
+        label: "폴더 열기",
+    },
+    CommandMeta {
+        id: "recent",
+        category: "파일·탭",
+        label: "최근 파일·폴더",
+    },
+    CommandMeta {
+        id: "copy",
+        category: "파일·탭",
+        label: "선택 본문 복사",
+    },
+    CommandMeta {
+        id: "close_tab",
+        category: "파일·탭",
+        label: "현재 탭 닫기",
+    },
+    CommandMeta {
+        id: "next_tab",
+        category: "파일·탭",
+        label: "다음 탭",
+    },
+    CommandMeta {
+        id: "prev_tab",
+        category: "파일·탭",
+        label: "이전 탭",
+    },
+    // 이동
+    CommandMeta {
+        id: "prev_screen",
+        category: "이동",
+        label: "이전 화면",
+    },
+    CommandMeta {
+        id: "next_screen",
+        category: "이동",
+        label: "다음 화면",
+    },
+    CommandMeta {
+        id: "up",
+        category: "이동",
+        label: "위로 이동",
+    },
+    CommandMeta {
+        id: "down",
+        category: "이동",
+        label: "아래로 이동",
+    },
+    CommandMeta {
+        id: "home",
+        category: "이동",
+        label: "책의 처음",
+    },
+    CommandMeta {
+        id: "end",
+        category: "이동",
+        label: "책의 끝",
+    },
+    CommandMeta {
+        id: "prev_chapter",
+        category: "이동",
+        label: "이전 회차·장",
+    },
+    CommandMeta {
+        id: "next_chapter",
+        category: "이동",
+        label: "다음 회차·장",
+    },
+    CommandMeta {
+        id: "next_bookmark",
+        category: "이동",
+        label: "다음 책갈피",
+    },
+    CommandMeta {
+        id: "prev_bookmark",
+        category: "이동",
+        label: "이전 책갈피",
+    },
+    CommandMeta {
+        id: "back",
+        category: "이동",
+        label: "이전 위치 복귀",
+    },
+    // 보기·서체
+    CommandMeta {
+        id: "single",
+        category: "보기·서체",
+        label: "한 쪽 보기",
+    },
+    CommandMeta {
+        id: "spread",
+        category: "보기·서체",
+        label: "두 쪽 보기",
+    },
+    CommandMeta {
+        id: "scroll",
+        category: "보기·서체",
+        label: "연속 스크롤",
+    },
+    CommandMeta {
+        id: "font_up",
+        category: "보기·서체",
+        label: "글자 크기 증가",
+    },
+    CommandMeta {
+        id: "font_down",
+        category: "보기·서체",
+        label: "글자 크기 감소",
+    },
+    CommandMeta {
+        id: "font_reset",
+        category: "보기·서체",
+        label: "글자 크기 기본값",
+    },
+    // 도구
+    CommandMeta {
+        id: "find",
+        category: "도구",
+        label: "본문 검색",
+    },
+    CommandMeta {
+        id: "find_next",
+        category: "도구",
+        label: "다음 검색 일치",
+    },
+    CommandMeta {
+        id: "find_prev",
+        category: "도구",
+        label: "이전 검색 일치",
+    },
+    CommandMeta {
+        id: "bookmark",
+        category: "도구",
+        label: "책갈피 전환",
+    },
+    CommandMeta {
+        id: "toc",
+        category: "도구",
+        label: "목차 패널",
+    },
+    CommandMeta {
+        id: "settings",
+        category: "도구",
+        label: "환경 설정",
+    },
+    CommandMeta {
+        id: "toggle_focus",
+        category: "도구",
+        label: "집중 모드 전환",
+    },
+    CommandMeta {
+        id: "toggle_tools",
+        category: "도구",
+        label: "집중 모드 도구 고정",
+    },
+    CommandMeta {
+        id: "fullscreen",
+        category: "도구",
+        label: "전체 화면 전환",
+    },
+    CommandMeta {
+        id: "cancel",
+        category: "도구",
+        label: "닫기 / 취소",
+    },
+];
+
+pub fn command_label(id: &str) -> &str {
+    ALL_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.label)
+        .unwrap_or(id)
+}
+
+/// Return active binding strings for `cmd_id`, inheriting defaults when omitted.
+pub fn effective_keys_for(settings: &Settings, cmd_id: &str) -> Vec<String> {
+    if let Some(list) = settings.keys.get(cmd_id) {
+        return list.clone();
+    }
+    default_keybindings().remove(cmd_id).unwrap_or_default()
+}
+
+/// Format a captured keystroke into canonical `Ctrl+Shift+Alt+<Key>` form.
+/// Returns `None` for bare modifier keys or empty inputs.
+pub fn format_keystroke_spec(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    let norm = if key == " " {
+        "space".to_string()
+    } else {
+        let raw = key.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        KeyCombo::normalize_key_name(raw)
+    };
+    if matches!(
+        norm.as_str(),
+        "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "meta"
+            | "super"
+            | "win"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+    ) {
+        return None;
+    }
+    let pretty_key = match norm.as_str() {
+        "+" => "Plus".to_string(),
+        "-" => "Minus".to_string(),
+        "," => "Comma".to_string(),
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "pageup" => "PageUp".to_string(),
+        "pagedown" => "PageDown".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "space" => "Space".to_string(),
+        "tab" => "Tab".to_string(),
+        "escape" => "Escape".to_string(),
+        "enter" => "Enter".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" => "Delete".to_string(),
+        other
+            if other.starts_with('f')
+                && other.len() <= 3
+                && other[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            other.to_ascii_uppercase()
+        }
+        other if other.len() == 1 && other.is_ascii() => other.to_ascii_uppercase(),
+        other => other.to_string(),
+    };
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    parts.push(&pretty_key);
+    Some(parts.join("+"))
+}
+
 /// Canonical command IDs and default bindings (R02 / R07).
 pub fn default_keybindings() -> BTreeMap<String, Vec<String>> {
     let entries: &[(&str, &[&str])] = &[
@@ -739,6 +1012,9 @@ pub struct KeyCombo {
 
 impl KeyCombo {
     pub fn normalize_key_name(raw: &str) -> String {
+        if raw == " " {
+            return "space".to_string();
+        }
         match raw.trim().to_ascii_lowercase().as_str() {
             "plus" | "=" | "equal" => "+".to_string(),
             "minus" | "-" => "-".to_string(),
@@ -1155,5 +1431,52 @@ mod tests {
         let k2 = zip_txt_book_key("abc123", "10화.txt", 1);
         assert_ne!(k1, k2);
         assert_eq!(k1, "zip:abc123:0:2화.txt");
+    }
+
+    #[test]
+    fn all_commands_match_default_keybindings_and_actions() {
+        let defaults = default_keybindings();
+        assert_eq!(ALL_COMMANDS.len(), defaults.len());
+        for cmd in ALL_COMMANDS {
+            assert!(
+                Action::from_command_id(cmd.id).is_some(),
+                "missing Action for {}",
+                cmd.id
+            );
+            assert!(
+                defaults.contains_key(cmd.id),
+                "missing default binding for {}",
+                cmd.id
+            );
+            assert!(!cmd.label.is_empty());
+        }
+    }
+
+    #[test]
+    fn format_keystroke_spec_round_trips_with_key_combo() {
+        assert_eq!(format_keystroke_spec(true, false, false, "control"), None);
+        assert_eq!(format_keystroke_spec(false, true, false, "shift"), None);
+        assert_eq!(format_keystroke_spec(false, false, false, ""), None);
+
+        let cases = [
+            (true, false, false, "f", "Ctrl+F"),
+            (true, true, false, "o", "Ctrl+Shift+O"),
+            (false, false, true, "left", "Alt+Left"),
+            (false, false, false, "pageup", "PageUp"),
+            (false, true, false, "f3", "Shift+F3"),
+            (true, false, false, ",", "Ctrl+Comma"),
+            (true, false, false, "=", "Ctrl+Plus"),
+            (true, false, false, "-", "Ctrl+Minus"),
+            (false, false, false, " ", "Space"),
+        ];
+        for (c, s, a, k, expected) in cases {
+            let spec = format_keystroke_spec(c, s, a, k).expect("spec");
+            assert_eq!(spec, expected);
+            let parsed = KeyCombo::parse(&spec).expect("parse");
+            assert_eq!(parsed.ctrl, c);
+            assert_eq!(parsed.shift, s);
+            assert_eq!(parsed.alt, a);
+            assert_eq!(parsed.key, KeyCombo::normalize_key_name(k));
+        }
     }
 }

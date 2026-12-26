@@ -255,9 +255,10 @@ pub fn save_settings_checked(
 
     let updated = serde_json::to_value(settings)?;
     merge_json(raw_root, updated);
-    // Replace `slots` wholesale so deleted slots are removed from settings.json.
+    // Replace `slots` and `keys` wholesale so deleted entries are removed from settings.json.
     if let Value::Object(root_map) = raw_root {
         root_map.insert("slots".to_string(), serde_json::to_value(&settings.slots)?);
+        root_map.insert("keys".to_string(), serde_json::to_value(&settings.keys)?);
     }
     let json = serde_json::to_string_pretty(raw_root)?;
 

@@ -17,7 +17,7 @@ pub enum IconName {
     SinglePage,
     SpreadPage,
     ScrollPage,
-    SettingsGa,
+    Settings,
     Focus,
     Fullscreen,
     ChevronLeft,
@@ -40,7 +40,7 @@ impl IconName {
             IconName::SinglePage => "icons/single-page.svg",
             IconName::SpreadPage => "icons/spread-page.svg",
             IconName::ScrollPage => "icons/scroll-page.svg",
-            IconName::SettingsGa => "icons/settings-ga.svg",
+            IconName::Settings => "icons/settings.svg",
             IconName::Focus => "icons/focus.svg",
             IconName::Fullscreen => "icons/fullscreen.svg",
             IconName::ChevronLeft => "icons/chevron-left.svg",
@@ -59,7 +59,6 @@ impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
             "icons/k-viewer.png" => Some(include_bytes!("../assets/icons/k-viewer.png")),
-            "icons/logo.svg" => Some(include_bytes!("../assets/icons/logo.svg")),
             "icons/file-open.svg" => Some(include_bytes!("../assets/icons/file-open.svg")),
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
             "icons/recent.svg" => Some(include_bytes!("../assets/icons/recent.svg")),
@@ -69,7 +68,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/single-page.svg" => Some(include_bytes!("../assets/icons/single-page.svg")),
             "icons/spread-page.svg" => Some(include_bytes!("../assets/icons/spread-page.svg")),
             "icons/scroll-page.svg" => Some(include_bytes!("../assets/icons/scroll-page.svg")),
-            "icons/settings-ga.svg" => Some(include_bytes!("../assets/icons/settings-ga.svg")),
+            "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/focus.svg" => Some(include_bytes!("../assets/icons/focus.svg")),
             "icons/fullscreen.svg" => Some(include_bytes!("../assets/icons/fullscreen.svg")),
             "icons/chevron-left.svg" => Some(include_bytes!("../assets/icons/chevron-left.svg")),
@@ -87,7 +86,6 @@ impl AssetSource for EmbeddedAssets {
         if path.is_empty() || path == "icons" || path == "icons/" {
             Ok(vec![
                 "icons/k-viewer.png".into(),
-                "icons/logo.svg".into(),
                 "icons/file-open.svg".into(),
                 "icons/folder.svg".into(),
                 "icons/recent.svg".into(),
@@ -97,7 +95,7 @@ impl AssetSource for EmbeddedAssets {
                 "icons/single-page.svg".into(),
                 "icons/spread-page.svg".into(),
                 "icons/scroll-page.svg".into(),
-                "icons/settings-ga.svg".into(),
+                "icons/settings.svg".into(),
                 "icons/focus.svg".into(),
                 "icons/fullscreen.svg".into(),
                 "icons/chevron-left.svg".into(),

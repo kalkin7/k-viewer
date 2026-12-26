@@ -33,10 +33,11 @@ use layout::{
 use reader_core::{
     Action, Anchor, AsyncGenerationGuard, ChromeMode, CleanedTextView, KeyMap, MouseZoneAction,
     NavHistory, RichSection, SearchHit, SearchSectionInput, SectionId, Settings, SettingsSlot,
-    ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState, build_cleaned_text,
-    current_txt_chapter_index, detect_txt_chapters, format_zip_member_path,
-    next_txt_chapter_offset, parse_hex_color, parse_zip_member_path, prev_txt_chapter_offset,
-    resolve_anchor_in_text, search_sections, zip_txt_book_key,
+    ThemeColors, ThemePreset, TxtChapter, ViewMode, WindowState, build_cleaned_text, command_label,
+    current_txt_chapter_index, default_keybindings, detect_txt_chapters, effective_keys_for,
+    format_keystroke_spec, format_zip_member_path, next_txt_chapter_offset, parse_hex_color,
+    parse_zip_member_path, prev_txt_chapter_offset, resolve_anchor_in_text, search_sections,
+    zip_txt_book_key,
 };
 use search_input::SearchInput;
 use std::ops::Range;
@@ -205,6 +206,13 @@ pub enum SettingsTab {
     Typo,
     Colors,
     Controls,
+    Shortcuts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutCapture {
+    pub command_id: String,
+    pub append: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +557,8 @@ pub struct KViewerApp {
     pub txt_raw_preview: bool,
     pub zip_picker: Option<ZipPickerState>,
     pub toc_display_limit: usize,
+    pub capturing_shortcut: Option<ShortcutCapture>,
+    pub shortcut_conflict_msg: Option<String>,
     pub last_failed_path: Option<PathBuf>,
     last_viewport_size: (f32, f32),
     pending_resize_at: Option<Instant>,
@@ -698,6 +708,8 @@ impl KViewerApp {
             txt_raw_preview: false,
             zip_picker: None,
             toc_display_limit: 200,
+            capturing_shortcut: None,
+            shortcut_conflict_msg: None,
             last_failed_path: None,
             last_viewport_size: (0.0, 0.0),
             pending_resize_at: None,
@@ -1869,9 +1881,13 @@ impl KViewerApp {
     }
 
     pub fn revert_settings_snapshot(&mut self, window: &Window) {
+        self.capturing_shortcut = None;
+        self.shortcut_conflict_msg = None;
         if let Some(prev) = self.saved_settings_snapshot.clone() {
             self.settings = prev;
         }
+        let (km, _) = KeyMap::from_settings(&self.settings);
+        self.keymap = km;
         if let (Some(off), Some(tab)) = (self.saved_anchor_snapshot, self.active_tab_mut()) {
             tab.history.reset_to_offset(off);
         }
@@ -1886,6 +1902,8 @@ impl KViewerApp {
         if !self.settings_open {
             return;
         }
+        self.capturing_shortcut = None;
+        self.shortcut_conflict_msg = None;
         self.saved_settings_snapshot = None;
         self.saved_anchor_snapshot = None;
         self.font_picker_open = false;
@@ -1894,6 +1912,77 @@ impl KViewerApp {
         let (resolved, _) = resolve_korean_font_name(&self.settings.font.family, &available);
         self.resolved_font = resolved;
         self.settings_open = false;
+    }
+
+    pub fn start_shortcut_capture(
+        &mut self,
+        command_id: String,
+        append: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_conflict_msg = None;
+        self.capturing_shortcut = Some(ShortcutCapture { command_id, append });
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn cancel_shortcut_capture(&mut self) {
+        self.capturing_shortcut = None;
+    }
+
+    pub fn assign_shortcut(&mut self, cmd_id: &str, spec: String, append: bool) -> bool {
+        let mut candidate = self.settings.clone();
+        let list = if append {
+            let mut existing = effective_keys_for(&candidate, cmd_id);
+            if !existing.iter().any(|k| k.eq_ignore_ascii_case(&spec)) {
+                existing.push(spec.clone());
+            }
+            existing
+        } else {
+            vec![spec.clone()]
+        };
+        candidate.keys.insert(cmd_id.to_string(), list);
+
+        let (km, conflicts) = KeyMap::from_settings(&candidate);
+        if let Some(c) = conflicts.first() {
+            let first = command_label(&c.first_command);
+            let second = command_label(&c.second_command);
+            let msg =
+                format!("단축키 충돌: '{spec}'은 이미 '{first}' / '{second}'에 사용 중입니다.");
+            self.shortcut_conflict_msg = Some(msg.clone());
+            self.status_banner = Some(msg);
+            self.capturing_shortcut = None;
+            return false;
+        }
+
+        self.settings.keys = candidate.keys;
+        self.keymap = km;
+        self.capturing_shortcut = None;
+        self.shortcut_conflict_msg = None;
+        self.persist_settings_now();
+        true
+    }
+
+    pub fn remove_shortcut_binding(&mut self, cmd_id: &str, idx: usize) {
+        let mut existing = effective_keys_for(&self.settings, cmd_id);
+        if idx < existing.len() {
+            existing.remove(idx);
+            self.settings.keys.insert(cmd_id.to_string(), existing);
+            let (km, _) = KeyMap::from_settings(&self.settings);
+            self.keymap = km;
+            self.shortcut_conflict_msg = None;
+            self.persist_settings_now();
+        }
+    }
+
+    pub fn reset_shortcuts_only(&mut self) {
+        self.capturing_shortcut = None;
+        self.shortcut_conflict_msg = None;
+        self.settings.keys = default_keybindings();
+        let (km, _) = KeyMap::from_settings(&self.settings);
+        self.keymap = km;
+        self.persist_settings_now();
+        self.status_banner = Some("단축키를 기본값으로 복원했습니다.".into());
     }
 
     fn slot_summary(&self) -> String {
@@ -2440,7 +2529,9 @@ impl KViewerApp {
             Action::ToggleTools => self.run_zone_action(MouseZoneAction::ToggleTools, window),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Cancel => {
-                if self.zip_picker.is_some() {
+                if self.capturing_shortcut.is_some() {
+                    self.capturing_shortcut = None;
+                } else if self.zip_picker.is_some() {
                     self.zip_picker = None;
                 } else if self.settings_open {
                     self.close_settings(window);
@@ -2464,6 +2555,25 @@ impl KViewerApp {
             return;
         }
         let ks = &ev.keystroke;
+        // Shortcut capture mode consumes the next non-modifier keystroke directly.
+        if let Some(cap) = self.capturing_shortcut.clone() {
+            let no_mods = !ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt;
+            if no_mods && ks.key.eq_ignore_ascii_case("escape") {
+                self.capturing_shortcut = None;
+                cx.notify();
+                return;
+            }
+            if let Some(spec) = format_keystroke_spec(
+                ks.modifiers.control,
+                ks.modifiers.shift,
+                ks.modifiers.alt,
+                &ks.key,
+            ) {
+                self.assign_shortcut(&cap.command_id, spec, cap.append);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(action) = self.keymap.resolve(
             ks.modifiers.control,
             ks.modifiers.shift,
@@ -3418,8 +3528,8 @@ impl Render for KViewerApp {
                     .child(div().mx_1().w(px(1.0)).h(px(18.0)).bg(line))
                     .child(self.icon_btn(
                         "tb-settings",
-                        IconName::SettingsGa,
-                        "독서 설정 · Ctrl+,",
+                        IconName::Settings,
+                        "환경 설정 · Ctrl+,",
                         self.settings_open,
                         |t, w, _| {
                             if t.settings_open {
@@ -4720,5 +4830,62 @@ mod tests {
         let prog = db.load_progress(bid).expect("load").expect("saved");
         assert_eq!(prog.anchor.utf8_byte_offset, 6);
         assert_eq!(db.list_recent_files(10).expect("rf").len(), 1);
+    }
+
+    #[test]
+    fn shortcut_assign_conflict_remove_and_reset() {
+        let dir =
+            std::env::temp_dir().join(format!("k-viewer-shortcut-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("settings.json");
+
+        let mut loaded = load_settings_detailed(&cfg);
+        let orig_next = effective_keys_for(&loaded.settings, "next_screen");
+        assert!(orig_next.iter().any(|k| k == "Space"));
+
+        // 1. Replace with a free key "N" -> accepted.
+        let mut candidate = loaded.settings.clone();
+        candidate
+            .keys
+            .insert("next_screen".into(), vec!["N".into()]);
+        let (km, conflicts) = KeyMap::from_settings(&candidate);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            km.resolve(false, false, false, "n"),
+            Some(Action::NextScreen)
+        );
+
+        // 2. Assigning a key already bound to `toc` ("Ctrl+T") -> conflict detected.
+        let mut conflict_cand = candidate.clone();
+        conflict_cand
+            .keys
+            .insert("next_screen".into(), vec!["Ctrl+T".into()]);
+        let (_, conflicts) = KeyMap::from_settings(&conflict_cand);
+        assert_eq!(conflicts.len(), 1);
+
+        // 3. Explicit unbind ("[]") persists cleanly and does not inherit defaults.
+        loaded
+            .settings
+            .keys
+            .insert("next_screen".into(), Vec::new());
+        let mt = save_settings_checked(&cfg, &loaded.settings, &mut loaded.raw_root, None, true)
+            .expect("save unbind");
+        let reloaded = load_settings_detailed(&cfg);
+        assert!(effective_keys_for(&reloaded.settings, "next_screen").is_empty());
+
+        // 4. Resetting keys restores default bindings on disk.
+        let mut reset = reloaded;
+        reset.settings.keys = default_keybindings();
+        let _ = save_settings_checked(&cfg, &reset.settings, &mut reset.raw_root, mt, true)
+            .expect("save reset");
+        let after = load_settings_detailed(&cfg);
+        assert!(
+            effective_keys_for(&after.settings, "next_screen")
+                .iter()
+                .any(|k| k == "Space")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
