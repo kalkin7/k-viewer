@@ -1,4 +1,4 @@
-# k-viewer v0.1.1
+# k-viewer v0.1.2
 
 Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT License).
 
@@ -18,13 +18,13 @@ Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT License
   - 본문 드래그 선택(`4px` 초과) 및 `Ctrl+C` 복사(양쪽 정렬 가상 공백·삽화 자리표시자 제외)
   - 한글 IME 조합 안전 본문 검색(NFC 정규화 + 영문 대소문자 무시, 청크 경계 중복 제거, 비동기 취소, 일치 강조, `100건` 단위 표시)
   - 책갈피(중복 방지, 삭제 즉시 되돌리기, `F2`/`Shift+F2`)
-  - Overlay 좌·우 패널(본문 비재배치), 집중 모드(`F10`, 상/하 12px 진입 · 600ms 숨김), 전체 화면(`F11`), 진행률 시크바
+  - Overlay 좌·우 패널(본문 비재배치, 통합 `환경 설정` 4개 탭: `서체·보기` / `색상` / `조작·문서` / `단축키`), 집중 모드(`F10`, 상/하 12px 진입 · 600ms 숨김), 전체 화면(`F11`), 진행률 시크바
   - 즉시 적용·유지 설정, 설정 저장 슬롯 3개(`slots`), 설치 글꼴 전체 선택기 + 굵기(300–700), 최근 파일·최근 폴더(각 최대 20개)
 - **미지원(범위 밖)**: DRM 해제, 고정판형 EPUB, PDF·MOBI·만화, 자동 스크롤, 하이라이트·메모·내보내기, 계정·클라우드 동기화, AI 연동, TTS, 원본 파일 편집·삭제.
 
 ## 실행 방법 (일반 / 포터블)
 
-1. `k-viewer-0.1.1-windows-x64.zip`을 원하는 폴더에 압축 해제합니다.
+1. `k-viewer-0.1.2-windows-x64.zip`을 원하는 폴더에 압축 해제합니다.
 2. **일반 모드**: `k-viewer.exe`를 실행합니다. 설정과 기록은 `%LOCALAPPDATA%\k-viewer\`에 저장됩니다.
 3. **포터블 모드**: `k-viewer.exe` 옆에 빈 파일 `portable.flag`를 만들면 실행 파일 옆 `data\` 폴더에 저장됩니다.
 4. 파일 인자 실행 또는 탐색기 드래그 앤 드롭을 지원합니다.
@@ -72,7 +72,7 @@ Windows 11 x64용 Rust + GPUI 한국어 소설 뷰어 (오픈소스, MIT License
 
 ## 소스 빌드 및 패키징 (Windows 11 x64)
 
-필수 도구: Rust `1.101.0-x86_64-pc-windows-msvc` (`rust-toolchain.toml` 고정, MSRV `1.85`), Visual Studio 2022 Build Tools (C++ MSVC), Windows 11 SDK (`fxc.exe`).
+필수 도구: Rust `1.101.0-x86_64-pc-windows-msvc` (`rust-toolchain.toml` 고정, MSRV `1.85`), Visual Studio 2022 Build Tools (C++ MSVC), Windows 11 SDK (`fxc.exe`, `rc.exe`).
 
 ```powershell
 rustup show active-toolchain

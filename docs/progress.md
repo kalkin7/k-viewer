@@ -1,5 +1,26 @@
 # k-viewer 진행 기록
 
+## v0.1.2 마이너 업데이트 (완료 · 2026-12-26)
+
+### 완료한 항목
+- **인앱 `단축키` 편집 탭 및 설정 버튼 기어 아이콘 개선 (`4ec31c5`)**:
+  - `crates/reader-core`: `CommandMeta`, `ALL_COMMANDS`(4개 분류 `파일·탭`/`이동`/`보기·서체`/`도구` 총 34개 명령), `command_label()`, `effective_keys_for()`, `format_keystroke_spec()` 추가. `KeyCombo::normalize_key_name`에서 `" "`를 `.trim()` 전에 `"space"`로 매핑하도록 버그 수정.
+  - `crates/store`: `save_settings_checked`가 `raw_root["keys"]`를 전체 교체해 단축키 제거·초기화가 디스크에 정확히 반영되도록 수정.
+  - `apps/k-viewer`: 통합 `환경 설정` 패널(4개 탭: `서체·보기` / `색상` / `조작·문서` / `단축키`)로 개편하고 `tb-settings` 아이콘을 `settings-ga.svg`에서 기어 아이콘(`assets/icons/settings.svg`)으로 교체. 키 캡처·중복 충돌 경고·개별 추가/삭제(`+`/`×`)·단축키만 기본값 복원·`되돌리기` 스냅샷 연동 구현(미사용 `logo.svg`·`settings-ga.svg`는 `EmbeddedAssets`에서 제외).
+- **버전 동기화 (`v0.1.2`)**:
+  - `Cargo.toml`, `Cargo.lock`(워크스페이스 5개 크레이트만 `0.1.2`, 외부 의존성 변경 0건), `THIRD_PARTY_NOTICES.md`, `scripts/generate-notices.ps1`, `scripts/package-windows.ps1`, `README.md`(`rc.exe` 빌드 전제·`단축키` 탭 안내 포함), `apps/k-viewer/src/main.rs` 모듈 주석 갱신.
+
+### 검증 결과 (`v0.1.2`)
+- `cargo fmt --all -- --check` → 통과 (`0`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` → 통과 (`0`, 경고 0건)
+- `cargo test --workspace --locked` → 통과 (`0`, 총 **70개**: `reader-core` 20, `formats` 16, `layout` 12, `store` 7, `k-viewer` 15)
+- `cargo build --release --locked --bin k-viewer` → 통과 (`0`, **`20.01 MiB`** / `20,982,784 bytes`)
+- `k-viewer.exe --version` → `k-viewer 0.1.2`
+- 배포 패키지: `dist/k-viewer-0.1.2-windows-x64.zip` (`7.84 MiB` / `8,217,782 bytes`, SHA256 `9cc4a2338363ca8d77888d47e277e97f410d27542dd42886c2728c084c5e6d33`)
+- 깨끗한 임시 폴더 포터블 스모크(`--instance kv-v012-clean-smoke --m2-verify`, `portable.flag`) → `exit=0`, `startup_to_first_body_ms: 346.46`, `data\settings.json`·`data\history.sqlite3` 자동 생성 확인
+
+---
+
 ## v0.1.1 패치 (완료 · 2026-12-26)
 
 ### 완료한 항목

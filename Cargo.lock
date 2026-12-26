@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "formats"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "encoding_rs",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "k-viewer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "formats",
  "gpui",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reader-core",
  "unicode-segmentation",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "reader-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4423,7 +4423,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "reader-core",

@@ -1,7 +1,7 @@
 ﻿# Packages k-viewer Windows x64 release archive (.zip + .sha256).
 param(
     [switch]$SkipBuild,
-    [string]$Version = "0.1.1",
+    [string]$Version = "0.1.2",
     [string]$OutDir = "dist"
 )
 
